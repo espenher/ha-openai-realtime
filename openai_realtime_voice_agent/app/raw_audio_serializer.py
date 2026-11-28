@@ -8,6 +8,7 @@ from pipecat.serializers.base_serializer import FrameSerializer, FrameSerializer
 
 from app.active_mode import ACTIVE
 from app.mic_test import MIC_TEST
+from app.recent_mic import RECENT_MIC
 
 logger = logging.getLogger(__name__)
 
@@ -171,6 +172,7 @@ class RawAudioSerializer(FrameSerializer):
             return None   # for the PC, not for OpenAI
         if ACTIVE.on_audio(message):
             return None   # active mode listens itself
+        RECENT_MIC.add(message, self._input_sample_rate)   # in case its transcript comes back in the wrong language
 
         self._mic_bytes += len(message)
         samples = array("h")

@@ -28,6 +28,8 @@ from app.avatar_body import TOUCH_NOTE_S, avatar_instructions, body_tag_action, 
 from app.ha_agent import MODE as AGENT_MODE, AgentReplies, HAConversationAgent
 from app.active_mode import ACTIVE
 from app.mic_test import MIC_TEST
+from app.recent_mic import RECENT_MIC
+from app.transcribe import make_english
 from app.transcript_logger import TranscriptLogger
 
 logger = logging.getLogger(__name__)
@@ -693,6 +695,8 @@ class WebSocketHandler:
         _agent_task = {"t": None, "text": ""}
         # When the device last woke (for dropping wake-word scraps, see _on_user_transcript).
         _last_wake = {"t": 0.0}
+        # When the realtime session's last transcript came (see _on_realtime_transcript).
+        _last_transcript = {"t": 0.0}
 
         async def _on_device_interrupt():
             AVATAR.send({"type": "interrupt"})
@@ -1199,7 +1203,17 @@ class WebSocketHandler:
             except Exception as e:
                 logger.warning(f"⚠️ could not re-create response for dropped turn: {e!r}")
 
-        self._user_transcript_handler = _on_user_transcript
+        async def _on_realtime_transcript(text: str):
+            # The realtime session's own transcript (wake-word turns; active mode transcribes
+            # itself). Now and then it comes back in another language (transcribe.py): then
+            # whisper-1 gets the mic audio since the wake or the last transcript.
+            heard_from = max(_last_wake["t"], _last_transcript["t"])
+            _last_transcript["t"] = time.monotonic()
+            if AGENT_MODE.active and text.strip() and not STALE_AUDIO.active:
+                text = await make_english(text, RECENT_MIC.since(heard_from), RECENT_MIC.rate)
+            await _on_user_transcript(text)
+
+        self._user_transcript_handler = _on_realtime_transcript
 
         # Active mode (active_mode.py): he talks without waking the device.
         async def _take_active_turn(text: str) -> bool:

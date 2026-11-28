@@ -19,6 +19,7 @@ from app.mcp_service import HomeAssistantMCPService
 from app.phase_emitter import TURN_LIVENESS, STALE_AUDIO
 from app.persona import CONFIG as PERSONA, SECOND as PERSONA_SECOND, STATE as PERSONA_STATE
 from app.active_mode import ACTIVE
+from app.transcribe import PROMPT as TRANSCRIPTION_PROMPT
 from app.avatar import HUB as AVATAR
 from app.avatar_body import avatar_tool_definitions, create_avatar_tool_handlers
 from app.disconnect_tool import get_disconnect_tool_definition, create_disconnect_tool_handler
@@ -721,10 +722,13 @@ class Application:
             # Optionally pin the input-transcription language to stop the model
             # drifting between languages (e.g. "nl"). Empty -> auto-detect.
             # transcription_model picks the STT used for the transcript text.
+            # In English it also gets a hint of what to expect, or it now and then
+            # translates him into another language (transcribe.py).
             transcription = (
                 InputAudioTranscription(
                     model=self.transcription_model,
                     language=self.transcription_language,
+                    prompt=TRANSCRIPTION_PROMPT if self.transcription_language.lower() == "en" else None,
                 )
                 if self.transcription_language
                 else None

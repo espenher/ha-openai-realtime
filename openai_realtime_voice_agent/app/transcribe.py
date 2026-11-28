@@ -5,11 +5,13 @@ utterance begins and ends, and only Espen's own speech is sent.
 
 gpt-4o-transcribe sometimes answers a short English clip in another language, even
 with the language set: it translates it ("why pastel?" came back as Irish "Cén fáth
-pastel?"). Two things keep it in English:
+pastel?", "evening scene" as Norwegian). Two things keep it in English:
   - PROMPT tells it what kind of speech to expect (OpenAI's own way to steer it).
+    The realtime session's transcription gets it too (main.py).
   - When the language is English and a transcript doesn't look English
-    (looks_foreign), the clip is sent once more to whisper-1, which keeps to the
-    language it's given.
+    (looks_foreign), the audio is sent once more to whisper-1, which keeps to the
+    language it's given (make_english). Wake-word turns do the same with the
+    realtime session's transcript and the mic audio kept in recent_mic.py.
 """
 
 from __future__ import annotations
@@ -48,16 +50,27 @@ to of in on at for with from by up down out off about into over just so and or b
 yeah yep nope ok okay oh hey hi please thanks thank lola now then too very really go going get
 got make like want need know think see look let's have has had some any all more one two
 """.split())
+# Common Norwegian and German words that aren't also English words.
+FOREIGN = set("""
+det er ikke jeg og som på hva hvor hvordan hvorfor deg meg dere har skal vil kan ut ser til nå
+bare også litt veldig sånn kanskje takk hei ja nei du mye mer gjøre gi få være blir ble fra
+eller når noe noen godt fint skjer lyset lysene
+ich ist das und nicht der ein eine mit auf sie wir sehr auch noch kann bitte danke nein mein
+wie warum
+""".split())
 # Letters English doesn't use (Norwegian æøå are fine: names like Bjølsen come up).
 NOT_ENGLISH_LETTERS = re.compile(r"[^\x00-\x7fæøåÆØÅ’‘“”–—…]")
+WORD = re.compile(r"[a-zæøå']+")
 
 
 def looks_foreign(text: str) -> bool:
     """True if an English transcript is probably in another language."""
     if NOT_ENGLISH_LETTERS.search(text):
         return True
-    words = re.findall(r"[a-z']+", text.lower())
-    return len(words) >= 3 and not any(w in ENGLISH for w in words)
+    words = WORD.findall(text.lower())
+    english = sum(w in ENGLISH for w in words)
+    foreign = sum(w in FOREIGN for w in words)
+    return (len(words) >= 3 and english == 0) or (foreign >= 2 and foreign > english)
 
 
 def _model() -> str:
@@ -100,15 +113,25 @@ async def _ask(wav: bytes, model: str, language: str) -> str:
         return ""
 
 
+def _language() -> str:
+    return os.environ.get("TRANSCRIPTION_LANGUAGE", "").strip().lower()
+
+
+async def make_english(text: str, audio: np.ndarray, rate: int = 16000) -> str:
+    """text, or whisper-1's take on the same audio if English was expected and text
+    doesn't look English."""
+    language = _language()
+    if language != "en" or not text or _model() == SECOND_OPINION or not looks_foreign(text):
+        return text
+    if len(audio) < rate * 0.3:
+        logger.info("🎧 the transcript didn't look English, but there's no audio to ask again with")
+        return text
+    logger.info(f"🎧 the transcript didn't look English → asking {SECOND_OPINION} too")
+    second = await _ask(wav_bytes(audio, rate), SECOND_OPINION, language)
+    return second or text
+
+
 async def transcribe(audio: np.ndarray, rate: int = 16000) -> str:
     """What's said in it; "" if nothing could be made out (or OpenAI couldn't be reached)."""
-    wav = wav_bytes(audio, rate)
-    language = os.environ.get("TRANSCRIPTION_LANGUAGE", "").strip().lower()
-    model = _model()
-    text = await _ask(wav, model, language)
-    if language == "en" and model != SECOND_OPINION and text and looks_foreign(text):
-        logger.info(f"🎧 the transcript didn't look English → asking {SECOND_OPINION} too")
-        second = await _ask(wav, SECOND_OPINION, language)
-        if second:
-            text = second
-    return text
+    text = await _ask(wav_bytes(audio, rate), _model(), _language())
+    return await make_english(text, audio, rate)
