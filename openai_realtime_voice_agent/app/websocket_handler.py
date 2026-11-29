@@ -28,6 +28,7 @@ from app.avatar_body import TOUCH_NOTE_S, avatar_instructions, body_tag_action, 
 from app.ha_agent import MODE as AGENT_MODE, AgentReplies, HAConversationAgent
 from app import memory
 from app.active_mode import ACTIVE
+from app.pc_link import PC_LINK
 from app.mic_test import MIC_TEST
 from app.recent_mic import RECENT_MIC
 from app.transcribe import make_english
@@ -864,6 +865,7 @@ class WebSocketHandler:
             phase_emitter.note_wake()
             phase_emitter.note_device_mic_opened()
             _last_wake["t"] = time.monotonic()
+            PC_LINK.note_he_spoke(_last_wake["t"])
             _announcing["v"] = False
             # Woken over a reply (or while one was being worked out): the user's turn now.
             await phase_emitter.barge_in()
@@ -1239,6 +1241,7 @@ class WebSocketHandler:
         async def _woken_while_active() -> None:
             phase_emitter.note_device_mic_opened()
             _last_wake["t"] = time.monotonic()
+            PC_LINK.note_he_spoke(_last_wake["t"])
             if tts_service is not None:
                 asyncio.create_task(tts_service.ensure_connected())
             if await phase_emitter.barge_in():

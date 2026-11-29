@@ -47,6 +47,7 @@ from pathlib import Path
 import numpy as np
 
 from app.his_speech import HisSpeech, Unknown, Utterance
+from app.pc_link import PC_LINK
 from app.transcribe import transcribe
 from app.voice_models import RATE, SpeechDetector, TurnEnd, VoicePrint
 
@@ -490,6 +491,7 @@ class ActiveMode:
         self._why = why
         self._window_before = self._window_until
         self._window_until = time.monotonic() + self._window_s
+        PC_LINK.note_he_spoke(self._said_from)   # ("did you see that?" looks back from here)
         if await self._take_turn(text):
             self._handed_over = self._phase() != "replying"
         else:

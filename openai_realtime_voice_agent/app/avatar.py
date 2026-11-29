@@ -53,6 +53,7 @@ from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from app import memory
 from app.active_mode import ACTIVE
 from app.mic_test import MIC_TEST
+from app.pc_link import PC_LINK
 from app.persona import CONFIG as PERSONA
 
 logger = logging.getLogger(__name__)
@@ -62,6 +63,7 @@ UPLOAD_DIR = pathlib.Path("/media/avatar")
 OLD_UPLOAD_DIR = pathlib.Path("/data/avatar")
 MEDIA_DIRS = (UPLOAD_DIR, pathlib.Path("/media"))
 # What she sees through Espen's phone camera: script.look_at_camera saves three
+# (script.look_at_screen, his PC's screen, saves up to three too: pc_link.py)
 # snapshots here, and the room's screen shows them (static/screen.js). A frame can
 # only be fetched for LOOK_SERVE_S after it was taken, never later.
 LOOK_FILES = tuple(pathlib.Path(f"/media/look_{n}.jpg") for n in (1, 2, 3))
@@ -188,6 +190,8 @@ class AvatarHub:
         app.router.add_get("/look/{n}", self._look)
         app.router.add_get("/mictest", MIC_TEST.handle)
         app.router.add_put("/voiceprint", self._put_voiceprint)
+        app.router.add_get("/pc/wait", PC_LINK.handle_wait)      # his PC (LolaPC): see pc_link.py
+        app.router.add_post("/pc/reply", PC_LINK.handle_reply)
         app.router.add_get("/ws", self._ws)
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
@@ -349,7 +353,8 @@ class AvatarHub:
                     continue
                 seen[path] = stamp
                 if n == 1:
-                    logger.info("👁 she's looking through the camera")
+                    logger.info("👁 she's looking " + ("at his screen" if time.monotonic() - PC_LINK.looked_at < 5
+                                                       else "through the camera"))
                 self.send({"type": "look", "frame": n, "v": int(stamp * 1000)})
 
     async def _look(self, request: web.Request) -> web.FileResponse:
