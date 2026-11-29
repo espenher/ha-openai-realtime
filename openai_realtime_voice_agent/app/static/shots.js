@@ -16,6 +16,9 @@
 //
 // A gesture can ask for its own shot while it plays (its Camera in Moods & gestures).
 //
+// Free look (the page's 🎥 button) holds the shots: you move the camera yourself and
+// it stays where you leave it, whatever she does, until you let go. Nothing is saved.
+//
 // Kept in the layout: Wide's view in layout.camera, Full body's and Close-up's in
 // layout.cameraShots, your own shots and the table in layout.shots.
 //
@@ -177,9 +180,10 @@ export function createShots(page) {
 
   // ---------- moving ----------
   const goalPos = new THREE.Vector3(), goalTarget = new THREE.Vector3(), lookAt = new THREE.Vector3();
-  let shot = 'wide', shotSince = -Infinity, snapping = true;
+  let shot = 'wide', shotSince = -Infinity, snapping = true, held = false;
   function update(dt, now) {
-    const want = wantedShot(now);
+    const want = wantedShot(now);   // kept up to date while held, so letting go picks the right shot
+    if (held) return;
     if (want !== shot && (snapping || now - shotSince >= SHOT_MIN_S)) { shot = want; shotSince = now; }
     poseOf(shot, goalPos, goalTarget);
     if (!shotOf(shot)?.follows) {   // a slow drift on a fixed shot, so the room doesn't look frozen
@@ -193,7 +197,22 @@ export function createShots(page) {
     snapping = false;
   }
   // Cut straight to the current shot next frame (on load, a new character, leaving the editor).
-  function snap() { snapping = true; }
+  // Not while held: the camera stays yours.
+  function snap() { if (!held) snapping = true; }
+
+  // ---------- holding ----------
+  // Free look: while held, the camera is left alone (the page moves it with the orbit
+  // controls). Letting go eases to the shot it wants from wherever the camera was left.
+  function hold(on) {
+    if (on === held) return;
+    held = on;
+    if (!on) {
+      lookAt.copy(page.orbit().target);   // where the camera looks now, so the ease starts there
+      shotSince = -Infinity;              // and goes to the wanted shot straight away
+    }
+  }
+  // What the camera looks at now, for starting free look without a jump.
+  const lookingAt = () => lookAt.clone();
 
   // ---------- editor ----------
   // The Camera section: pick where (Default, a sit spot, Dancing) and choose its shot
@@ -254,7 +273,8 @@ export function createShots(page) {
     }
     section.append(row(button('+ Shot from this view', addShot)),
       note('Line the editor camera up, then "Set to this view". A shot that follows her keeps the angle it had on her ' +
-           'when you set it, wherever she is: set one meant for a sit spot while she sits there ("Sit here" in Selected).'));
+           'when you set it, wherever she is: set one meant for a sit spot while she sits there ("Sit here" in Selected). ' +
+           'Just want a quick look of your own? Use 🎥 (C) outside the editor: it changes no shots.'));
   }
   function lookThrough(id) {
     const pos = new THREE.Vector3(), target = new THREE.Vector3();
@@ -316,6 +336,8 @@ export function createShots(page) {
   return {
     update,
     snap,
+    hold,
+    lookingAt,
     frameGesture,
     // For the gesture's Camera choice in Moods & gestures: [[id, name]], and 'keep'.
     choices: () => [...allShots().map(s => [s.id, s.name]), ['keep', 'Camera stays']],

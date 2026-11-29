@@ -56,6 +56,11 @@
   body:not(.viewing) #handToggle, #handToggle:hover, body.hand #handToggle { opacity: 1; }
   body.hand #handToggle { background: var(--accent); border-color: var(--accent); }
   body.editing #handToggle { display: none; }
+  #lookToggle { position: fixed; top: 94px; right: 10px; opacity: 0; transition: opacity .3s; }
+  body:not(.viewing) #lookToggle, #lookToggle:hover, body.freeLook #lookToggle { opacity: 1; }
+  body.freeLook #lookToggle { background: var(--accent); border-color: var(--accent); color: #0b1020; }
+  body.editing #lookToggle { display: none; }
+  body.freeLook:not(.editing) #stage { cursor: grab; }
   #markersToggle { position: fixed; top: 10px; left: 10px; display: none; }
   body.editing #markersToggle { display: block; }
   body.editing.noMarkers #markersToggle { background: var(--accent); border-color: var(--accent); }
@@ -81,6 +86,7 @@
 <div id="debug"></div>
 <button id="editToggle" title="Edit the room (M)">✎ Edit room</button>
 <button id="handToggle" title="A hand to touch her with (H): the mouse moves it, the scroll wheel nearer and further, hold the left button to grab">🖐</button>
+<button id="lookToggle" title="Look around yourself (C): drag to turn, right-drag to move, scroll to zoom. The camera stays where you leave it, even when she talks, until you click this again (or press C or Esc)">🎥</button>
 <button id="markersToggle" title="Hide the spots, touch zones, handles and spot-only furniture, to see the room as it is (V)">👁 Hide markers</button>
 
 <div id="editor">
@@ -2121,11 +2127,11 @@ function setEditing(on) {
   editing = on;
   document.body.classList.toggle('editing', on);
   document.body.classList.toggle('viewing', !on);
-  orbit.enabled = on;
+  orbit.enabled = on || freeLook;
   spotsGroup.visible = on && !markersHidden;
   gizmo.enabled = on && !markersHidden;
   if (on) {
-    orbit.target.copy(shots.wideTarget());
+    if (!freeLook) orbit.target.copy(shots.wideTarget());   // in free look, the editor starts from your view
     orbit.update();
     refreshFiles();
     buildWardrobeUI();
@@ -2143,7 +2149,7 @@ function setEditing(on) {
     memoryEditor.load();
   } else {
     select(null);
-    applyViewCamera();
+    applyViewCamera();   // (in free look the camera stays where the editor left it)
     // Time in the editor isn't her quiet time: the idle rules (updateActivity) are
     // paused while editing, and without this Done set them off at once if the editor
     // was open longer than "Idle after", so she always walked off.
@@ -2153,6 +2159,30 @@ function setEditing(on) {
 $('editToggle').onclick = () => setEditing(true);
 $('markersToggle').onclick = () => setMarkersHidden(!markersHidden);
 $('exitEdit').onclick = () => setEditing(false);
+
+// ---------- free look (🎥): the camera is yours until you give it back ----------
+// Drag to turn, right-drag to move, scroll to zoom. The shots (shots.js) are held, so
+// the camera stays where you leave it while she talks, moves or gestures. Click again
+// (or C, or Esc) and they take over, easing from where you left it. Not saved: a reload
+// gives the camera back too. The 🖐 hand also uses the mouse, so only one is out at a time.
+let freeLook = false;
+function setFreeLook(on) {
+  if (on === freeLook) return;
+  freeLook = on;
+  document.body.classList.toggle('freeLook', on);
+  if (on) {
+    if (touch.handOn) touch.setHand(false);
+    orbit.target.copy(shots.lookingAt());   // start from exactly what's on screen
+    orbit.update();
+  }
+  shots.hold(on);
+  orbit.enabled = editing || on;
+}
+function setHand(on) {
+  if (on) setFreeLook(false);
+  touch.setHand(on);
+}
+$('lookToggle').onclick = () => setFreeLook(!freeLook);
 
 function select(obj) {
   selected = obj;
@@ -2366,7 +2396,9 @@ addEventListener('keydown', e => {
   const k = e.key.toLowerCase();
   if (k === 'd') debugOn = !debugOn;
   else if (k === 'm') setEditing(!editing);
-  else if (k === 'h' && !editing) touch.setHand(!touch.handOn);
+  else if (k === 'h' && !editing) setHand(!touch.handOn);
+  else if (k === 'c' && !editing) setFreeLook(!freeLook);
+  else if (k === 'escape' && !editing && freeLook) setFreeLook(false);
   else if (k === 'v' && editing) setMarkersHidden(!markersHidden);
   else if (editing && k === 'g') setMode('translate');
   else if (editing && k === 'r') setMode('rotate');
@@ -2641,7 +2673,7 @@ const touch = createTouch({
   tell: message => { if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'touch', ...message })); },
   fromAnimation, layered,
 });
-$('handToggle').onclick = () => touch.setHand(!touch.handOn);
+$('handToggle').onclick = () => setHand(!touch.handOn);
 
 // ---------- screen (screen.js): the monitor showing what she sees through the camera ----------
 const monitor = createScreen({
@@ -2667,7 +2699,8 @@ renderer.setAnimationLoop(() => {
   mouth += (target - mouth) * (target > mouth ? 0.55 : 0.25);
 
   roomMixer?.update(dt);
-  if (editing) orbit.update(); else shots.update(dt, now);
+  if (editing || freeLook) orbit.update();
+  if (!editing) shots.update(dt, now);   // held in free look: it only keeps track then
   updateSpotItems();
   updateGaze(dt, now);
   updateWallClips();
