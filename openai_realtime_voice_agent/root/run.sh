@@ -86,6 +86,8 @@ ACTIVE_MODE_MINUTES=$(bashio::config 'active_mode_minutes' '30')
 export ACTIVE_MODE_MINUTES
 ACTIVE_MODE_WINDOW_SECONDS=$(bashio::config 'active_mode_window_seconds' '45')
 export ACTIVE_MODE_WINDOW_SECONDS
+ACTIVE_MODE_INTERRUPT=$(bashio::config 'active_mode_interrupt' 'true')
+export ACTIVE_MODE_INTERRUPT
 export MAIN_PERSONA_NAME MAIN_PERSONA_ENABLED SECOND_PERSONA_NAME ELEVENLABS_MODEL PERSONA_ENTITY SECOND_PERSONA_WAKE_WORD
 if bashio::config.has_value 'second_persona_instructions'; then
     SECOND_PERSONA_INSTRUCTIONS=$(bashio::config 'second_persona_instructions')

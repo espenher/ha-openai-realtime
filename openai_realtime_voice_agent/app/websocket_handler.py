@@ -1252,6 +1252,13 @@ class WebSocketHandler:
             await phase_emitter.force_idle("he went on talking")
             return said
 
+        # He talked over her (active mode): she stops, like when he wakes her mid-reply.
+        # What's left of her reply isn't sent; the device plays out its short buffer.
+        async def _interrupted_by_him() -> None:
+            AVATAR.send({"type": "interrupt"})
+            if await phase_emitter.barge_in():
+                await phase_emitter._emit("idle")   # active mode listens from here
+
         def _log_overheard(text: str) -> None:
             memory.log_turn(ha_agent.conversation if ha_agent else None, "overheard", text, "", "")
 
@@ -1261,6 +1268,7 @@ class WebSocketHandler:
             send_idle=lambda: _tell_device("idle"),
             take_turn=_take_active_turn,
             take_back=_take_back_active_turn,
+            interrupt=_interrupted_by_him,
             woken=_woken_while_active,
             page=AVATAR.send,
             overheard=_log_overheard,

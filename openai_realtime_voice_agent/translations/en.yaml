@@ -323,8 +323,15 @@ configuration:
   active_mode_window_seconds:
     name: "🎧 Active mode · Window (seconds)"
     description: >-
-      What you say this long after you last talked with her is taken to be
-      for her. Later she only answers her name or a question.
+      What you begin saying this long after you last talked with her is
+      taken to be for her. Later she answers her name, a question, or (within
+      3 minutes of her last answer) more than a few words.
+  active_mode_interrupt:
+    name: "🎧 Active mode · Talk over her"
+    description: >-
+      In active mode the Voice PE's mic stays open while she talks, so you can
+      interrupt her by talking: she stops about a second after you start.
+      Turn off if her own voice or a video keeps stopping her.
   second_persona_wake_word:
     name: "👥 Persona · Second persona wake word"
     description: >-

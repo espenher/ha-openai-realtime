@@ -7,7 +7,11 @@ anything for ACTIVE_MODE_MINUTES.
 
 While it's on:
 - The device is told "listening" whenever nothing else is going on, which keeps its mic
-  open. (It's closed by itself while she talks.)
+  open. With ACTIVE_MODE_INTERRUPT (the default) it's told "listening" while she talks
+  too: it plays her voice whatever it's told, and only closes its mic for "replying".
+  Then he can talk over her: once his voice has been made out over hers for INTERRUPT_S,
+  she stops (interrupt), and gets what he says next, with a note that she was cut off.
+  Each answer leaves a log line with numbers on how she sounded in the mic.
 - The mic doesn't go to OpenAI's realtime session. his_speech.py, on this machine, finds
   what Espen says by his voice print, and leaves everybody and everything else out. Only
   that is transcribed (transcribe.py).
@@ -62,6 +66,9 @@ FOLLOW_UP_WORDS = 6     # ... from this many words on
 GRACE_S = 0.8
 UNFINISHED_S = 2.0      # ... this long when it sounds unfinished, or was cut off ("other voice", "too long")
 MAKE_OUT_S = 1.2        # speech that began again gets this much longer to be made out as his
+# Talking over her: his voice made out this long over hers stops her ...
+INTERRUPT_S = 0.6
+OVER_HER_LIMIT = 0.35   # ... once it has sounded this much like him (a little stricter than usual)
 # Words a sentence doesn't end on, even with a full stop after them ("on", "for" and
 # "that" do: "Turn the lights on.").
 UNFINISHED_WORDS = set("and but or because cause cuz um uh uhm erm the a an my your our their if than".split())
@@ -96,6 +103,11 @@ def is_quiet(reply: str) -> bool:
     return "[quiet]" in reply.lower() and not TAG.sub("", reply).strip()
 
 
+def _db(audio: np.ndarray) -> float:
+    """How loud, in dB below full scale."""
+    return 20 * float(np.log10(np.sqrt(np.mean(np.square(audio))) + 1e-9)) if len(audio) else -180.0
+
+
 def _seconds(name: str, default: float) -> float:
     try:
         return max(1.0, float(os.environ.get(name, "") or default))
@@ -118,6 +130,11 @@ class ActiveMode:
         self._said_from = 0.0         # when he began saying it
         self._handed_over = False     # she's working out an answer to what he said (not talking yet)
         self._replied_at = 0.0        # when her last answer (not [quiet]) ended
+        self._her_talking = False     # she's talking, and the mic is open (talking over her)
+        self._over_her_since = None   # when his voice was made out over hers
+        self._cut_off = False         # her last answer was cut off by him (she's told, once)
+        self._her = {}                # numbers on how she sounds in the mic, this answer
+        self._room_db = None          # the mic's usual level when nobody talks
         self._why = ""                # why his last words are for her (a key of WHY)
         self._overheard: deque = deque(maxlen=OVERHEARD_LINES)   # (when, text)
         self._window_until = 0.0      # until when what he says is taken to be for her
@@ -152,15 +169,18 @@ class ActiveMode:
         logger.info(f"🎧 active mode's models loaded (voice check {took[0]:.0f} ms, end of turn {took[1]:.0f} ms); "
                     + (f"{len(voice.known)} voice prints" if voice.known is not None else "no voice print yet"))
 
-    def connect(self, *, phase, send_listening, send_idle, take_turn, take_back, woken, page, overheard) -> None:
+    def connect(self, *, phase, send_listening, send_idle, take_turn, take_back, interrupt, woken, page,
+                overheard) -> None:
         """phase(): her current phase. send_listening(), send_idle(): async, to the device.
         take_turn(text): async, she gets what he said; False if she can't now.
         take_back(): async, drops the answer she's working out; what she'd been asked ("" if
-        it was too late). woken(): async, the wake word was said. page(message): to the
-        avatar pages. overheard(text): what he said that she isn't asked about (chat log)."""
+        it was too late). interrupt(): async, she stops talking (he talked over her).
+        woken(): async, the wake word was said. page(message): to the avatar pages.
+        overheard(text): what he said that she isn't asked about (chat log)."""
         self._phase, self._send_listening, self._send_idle = phase, send_listening, send_idle
-        self._take_turn, self._take_back, self._on_woken = take_turn, take_back, woken
+        self._take_turn, self._take_back, self._interrupt, self._on_woken = take_turn, take_back, interrupt, woken
         self._page, self._log_overheard = page, overheard
+        self._talk_over = os.environ.get("ACTIVE_MODE_INTERRUPT", "true").strip().lower() != "false"
         self._window_s = _seconds("ACTIVE_MODE_WINDOW_SECONDS", 45)
         self._minutes = _seconds("ACTIVE_MODE_MINUTES", 30)
 
@@ -193,7 +213,8 @@ class ActiveMode:
         self._audio.put_nowait(None)
         self._deaf = self._phase() == "replying"
         self._said, self._why, self._quiet, self._looking = [], "", False, False
-        self._handed_over = False
+        self._handed_over = self._her_talking = self._cut_off = False
+        self._her = {}
         self._overheard.clear()
         self._heard_at, self._window_until, self._mic_at = now, now + self._window_s, now
         self._tasks = [asyncio.create_task(self._keep_on(job)) for job in (self._listen, self._answer, self._watch)]
@@ -215,7 +236,9 @@ class ActiveMode:
     async def stop(self, why: str) -> None:
         if not self.on:
             return
-        self.on, self._why = False, ""
+        self.on, self._why, self._her_talking = False, "", False
+        if self._his is not None:
+            self._his.scores = None
         me = asyncio.current_task()
         for task in self._tasks:
             if task is not me:
@@ -242,13 +265,23 @@ class ActiveMode:
         if not self.on:
             return value
         if value == "replying":
-            self._deaf, self._handed_over = True, False
+            self._handed_over = False
+            if self._talk_over:   # the mic stays open (and he isn't forgotten): he may talk over her
+                if not self._her_talking:
+                    self._her_talking, self._over_her_since, self._cut_off = True, None, False
+                    self._her = {"from": time.monotonic(), "db": [], "stopped": None, "his_from": None}
+                    self._his.scores = []
+                return "listening"
+            self._deaf = True
             self._audio.put_nowait(None)
         elif value == "idle":   # her turn is over: back to listening
             now = self._mic_at = time.monotonic()
             if self._deaf:   # (not when an answer was dropped: he may be talking right now)
                 self._audio.put_nowait(None)
             self._deaf, self._handed_over = False, False
+            if self._her_talking:
+                self._her_talking = False
+                self._log_her()
             if self._quiet:
                 self._window_until = min(self._window_until, self._window_before)
             else:
@@ -345,6 +378,11 @@ class ActiveMode:
                     logger.warning("🎧 the models can't keep up with the mic")
             self._his.lenient = time.monotonic() < self._lenient_until
             audio = np.frombuffer(b"".join(pieces), "<i2").astype(np.float32) / 32768
+            level = _db(audio)
+            if self._her_talking:
+                self._her["db"].append(level)
+            elif not self._his.talking:   # the room's own level, roughly
+                self._room_db = level if self._room_db is None else 0.98 * self._room_db + 0.02 * level
             try:
                 found = await asyncio.to_thread(self._his.feed, audio)
             except Exception as e:
@@ -364,6 +402,45 @@ class ActiveMode:
                         asyncio.create_task(self._went_on())
                     if time.monotonic() < self._window_until and self._phase() in (None, "idle"):
                         self._look(True)
+            if self._her_talking:
+                self._over_her()
+
+    def _over_her(self) -> None:
+        """While she talks: once his voice has been made out over hers for INTERRUPT_S, she stops."""
+        if not self._his.talking:
+            self._over_her_since = None
+            return
+        now = time.monotonic()
+        if self._over_her_since is None:
+            self._over_her_since = now
+            if self._her.get("his_from") is None:
+                self._her["his_from"] = len(self._his.scores or [])
+        held = now - self._over_her_since
+        if held >= INTERRUPT_S and self._his.best >= OVER_HER_LIMIT and not self._her.get("stopped"):
+            self._her["stopped"] = (now - self._her["from"], self._his.best, held)
+            self._cut_off = True
+            logger.info(f"🎧 he talked over her → she stops (his voice {self._his.best:.2f}, {held:.1f}s)")
+            asyncio.create_task(self._interrupt())
+
+    def _log_her(self) -> None:
+        """Numbers on how she sounded in the mic while she talked (and whether he stopped her)."""
+        her, scores = self._her, list(self._his.scores or [])
+        self._his.scores, self._her = None, {}
+        if not her:
+            return
+        mine = scores[:her["his_from"]] if her.get("his_from") is not None else scores   # before he talked
+        db = sorted(her["db"])
+        parts = [f"mic {np.median(db):.0f} dBFS, loudest {db[-1]:.0f}" if db else "no mic audio"]
+        if self._room_db is not None:
+            parts[0] += f" (room {self._room_db:.0f})"
+        parts.append(f"her voice checked {len(mine)}×, highest {max(mine):.2f}, 90% under {np.percentile(mine, 90):.2f}"
+                     if mine else "her voice not checked")
+        if her.get("stopped"):
+            at, score, held = her["stopped"]
+            parts.append(f"he stopped her {at:.1f}s in (his voice {score:.2f} after {held:.1f}s)")
+        elif her.get("his_from") is not None:
+            parts.append(f"he talked, she wasn't stopped (best {max(scores[her['his_from']:] or [0]):.2f})")
+        logger.info(f"🎧 while she talked ({time.monotonic() - her['from']:.1f}s): " + "; ".join(parts))
 
     async def _went_on(self) -> None:
         """He goes on talking while she works out her answer: drop it, and give her all of it."""
@@ -483,9 +560,12 @@ class ActiveMode:
         self._overheard.clear()
         why, self._why = self._why, ""
         aside = ""
+        if self._cut_off:
+            self._cut_off = False
+            aside += "(He talked over your last answer, so you stopped partway: he may not have heard the rest.)\n\n"
         if lines:
-            aside = ("(Overheard from Espen before this, not necessarily said to you: "
-                     + " / ".join(lines) + ")\n\n")
+            aside += ("(Overheard from Espen before this, not necessarily said to you: "
+                      + " / ".join(lines) + ")\n\n")
         if why:
             aside += f"(Heard in active mode. {WHY[why]})\n\n"
         return aside

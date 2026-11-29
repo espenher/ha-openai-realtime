@@ -65,6 +65,7 @@ class HisSpeech:
     def __init__(self, detector: SpeechDetector, voice: VoicePrint, turn_end: TurnEnd) -> None:
         self._detector, self._voice, self._turn_end = detector, voice, turn_end
         self.lenient = False
+        self.scores: list | None = None   # when a list, every voice check's score is added to it
         self._resets = 0
         self.reset()
 
@@ -95,6 +96,11 @@ class HisSpeech:
     def heard(self) -> int:
         """Samples heard since the last reset."""
         return self._now
+
+    @property
+    def best(self) -> float:
+        """How much what he's saying now sounds like him, at best (0 when he isn't talking)."""
+        return self._best if self._begin is not None else 0.0
 
     def went_on(self, utterance: Utterance) -> bool:
         """Has there been speech (anyone's, not yet made out) since the utterance ended?"""
@@ -143,6 +149,8 @@ class HisSpeech:
 
     def _compare(self, start: int, end: int, limit: float, found: list) -> None:
         score = self._voice.score(self._piece(start, end))
+        if self.scores is not None:
+            self.scores.append(score)
         self._closest = max(self._closest, score)
         if score < limit:
             return
