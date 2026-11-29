@@ -1113,6 +1113,23 @@ function updateWallClips() {
   wallClips.forEach((plane, i) => plane.copy(behind[i] ?? WALL_CLEAR));
 }
 
+// What stands between two points, for the camera (shots.js): how far from `from` the
+// first room part or piece of furniture on the way is, or Infinity if nothing is.
+// Walls don't count (a camera behind one sees through it, above), nor hidden things.
+const sightRay = new THREE.Raycaster();
+const shownInScene = o => { for (; o; o = o.parent) if (!o.visible) return false; return true; };
+function inTheWay(from, to) {
+  const dir = to.clone().sub(from);
+  sightRay.set(from, dir.clone().normalize());
+  sightRay.far = dir.length();
+  for (const hit of sightRay.intersectObjects([roomGroup, itemsGroup], true)) {
+    if (!shownInScene(hit.object)) continue;
+    if (roomWalls.some(plane => plane.distanceToPoint(hit.point) < WALL_CUT_IN + 0.05)) continue;
+    return hit.distance;
+  }
+  return Infinity;
+}
+
 async function addItemObject(item) {
   const g = await glbLoader.loadAsync(`files/${encodeURIComponent(item.file)}`);
   if (BOOK_FILE.test(item.file)) {
@@ -1238,6 +1255,7 @@ const shots = createShots({
   spots: () => layout.spots || [],
   spotLabel: s => spotLabel(s),
   headHeight: ch => headHeight(ch),
+  inTheWay,
   status: text => { $('saveStatus').textContent = text; },
 });
 

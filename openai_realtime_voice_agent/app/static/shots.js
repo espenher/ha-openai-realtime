@@ -54,6 +54,7 @@ const EASE_RATE = 2.2;         // how quickly the camera eases to a new shot (pe
 //   phase()              'idle', 'listening', 'thinking' or 'replying'
 //   spots()              the layout's spots; spotLabel(spot) a spot's name for lists
 //   headHeight(ch)       how high her head is above her feet
+//   inTheWay(from, to)   how far from `from` the first furniture between the points is (Infinity: none)
 //   status(text)         a line under the Save button
 // }
 export function createShots(page) {
@@ -111,7 +112,8 @@ export function createShots(page) {
     const root = ch.root.position, h = page.headHeight(ch);
     const dir = new THREE.Vector3(0, 0, 1).applyQuaternion(ch.root.quaternion);
     const wide = layout().camera;
-    if (wide) dir.lerp(new THREE.Vector3().fromArray(wide.position).sub(root).setY(0).normalize(), 0.5).normalize();
+    if (wide) dir.lerp(new THREE.Vector3().fromArray(wide.position).sub(root).setY(0).normalize(), 0.5);
+    dir.setY(0).normalize();   // level: from the side, never from below the floor
     const bone = name => ch.vrm.humanoid.getNormalizedBoneNode(name)?.getWorldPosition(new THREE.Vector3());
     let span;
     if (id === 'close') {
@@ -119,12 +121,17 @@ export function createShots(page) {
       outTarget.y += 0.02;
       span = 0.62;
     } else {
-      // From her actual head and feet, so a seated pose is framed as well as a standing one.
+      // From her actual head and feet, so a seated pose is framed as well as a standing one,
+      // and from side to side as the camera sees her, so she fits lying down too.
       const head = bone('head'), hips = bone('hips'), feet = [bone('leftFoot'), bone('rightFoot')].filter(Boolean);
       if (head && hips && feet.length) {
-        const top = head.y + 0.2 * ch.root.scale.y, bottom = Math.min(...feet.map(f => f.y)) - 0.05;
-        outTarget.set(hips.x, (top + bottom) / 2, hips.z);
-        span = Math.max(0.6, (top - bottom) * 1.15);
+        const s = ch.root.scale.y;
+        const top = head.y + 0.2 * s, bottom = Math.min(...feet.map(f => f.y)) - 0.05;
+        const side = new THREE.Vector3(-dir.z, 0, dir.x);   // across the view
+        const across = [head, hips, ...feet].map(p => p.dot(side));
+        const left = Math.min(...across) - 0.15 * s, right = Math.max(...across) + 0.15 * s;
+        outTarget.set(hips.x, (top + bottom) / 2, hips.z).addScaledVector(side, (left + right) / 2 - hips.dot(side));
+        span = Math.max(0.6, (top - bottom) * 1.15, (right - left) * 1.15 / camera.aspect);
       } else {
         outTarget.set(root.x, root.y + h * 0.52, root.z);
         span = h * 1.3;
@@ -133,6 +140,47 @@ export function createShots(page) {
     const distance = (span / 2) / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
     outPos.copy(outTarget).addScaledVector(dir, distance);
     outPos.y += span * 0.06;
+    clearView(id, ch, outPos, outTarget, id === 'close' ? [bone('head')] : [bone('head'), outTarget]);
+  }
+
+  // Furniture can stand between a worked-out shot and her (a table in front of the sofa).
+  // Then it looks from a little further round her, or, if every way round is blocked,
+  // from closer in. Worked out again when the shot or her place changes, and every
+  // second or so; the way it found is tried first, so it doesn't flick between two.
+  const TURNS = [0, 25, -25, 50, -50, 75, -75];   // degrees round her, nearest first
+  const RECHECK_S = 1;
+  const SIGHT_GAP = 0.1;    // the sight lines stop this short of her (bones sit inside cushions)
+  const NEAREST = 0.35;     // pulled in no closer than this to what it looks at
+  const UP = new THREE.Vector3(0, 1, 0);
+  let sight = { key: '', turn: 0, pull: Infinity, at: -Infinity };
+  function clearView(id, ch, outPos, outTarget, points) {
+    if (!page.inTheWay) return;
+    const now = performance.now() / 1000;
+    const place = ch.root.position.toArray().map(v => Math.round(v * 2) / 2).join(',');
+    const key = `${id}|${ch.away}|${ch.sitSpotId}|${place}`;
+    if (key !== sight.key || now - sight.at > RECHECK_S) {
+      sight = { key, at: now, ...findWay(outPos, outTarget, points.filter(Boolean), key === sight.key ? sight.turn : 0) };
+    }
+    turnRound(outPos, outTarget, sight.turn);
+    const offset = outPos.clone().sub(outTarget);
+    if (sight.pull < offset.length()) outPos.copy(outTarget).addScaledVector(offset.normalize(), sight.pull);
+  }
+  function findWay(pos, target, points, tryFirst) {
+    const clear = from => points.every(p => {
+      const to = p.clone().addScaledVector(from.clone().sub(p).normalize(), SIGHT_GAP);
+      return page.inTheWay(from, to) === Infinity;
+    });
+    for (const turn of [tryFirst, ...TURNS.filter(t => t !== tryFirst)]) {
+      if (clear(turnRound(pos.clone(), target, turn))) return { turn, pull: Infinity };
+    }
+    // Blocked every way round: straight on, but in front of what's in the way.
+    const hit = page.inTheWay(target, pos);
+    return { turn: 0, pull: hit === Infinity ? Infinity : Math.max(NEAREST, hit - SIGHT_GAP) };
+  }
+  // pos turned round `target` by `degrees` (about the vertical).
+  function turnRound(pos, target, degrees) {
+    if (!degrees) return pos;
+    return pos.sub(target).applyAxisAngle(UP, THREE.MathUtils.degToRad(degrees)).add(target);
   }
 
   // ---------- choosing ----------
