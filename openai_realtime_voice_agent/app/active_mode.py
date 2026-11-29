@@ -9,8 +9,9 @@ While it's on:
 - The device is told "listening" whenever nothing else is going on, which keeps its mic
   open. With ACTIVE_MODE_INTERRUPT (the default) it's told "listening" while she talks
   too: it plays her voice whatever it's told, and only closes its mic for "replying".
-  Then he can talk over her: once his voice has been made out over hers for INTERRUPT_S,
-  she stops (interrupt), and gets what he says next, with a note that she was cut off.
+  Then he can talk over her: once his voice has been made out over hers for INTERRUPT_S
+  (or at once, when it's plainly his), she stops (interrupt), and gets what he says next,
+  with a note that she was cut off.
   Each answer leaves a log line with numbers on how she sounded in the mic.
 - The mic doesn't go to OpenAI's realtime session. his_speech.py, on this machine, finds
   what Espen says by his voice print, and leaves everybody and everything else out. Only
@@ -69,6 +70,7 @@ MAKE_OUT_S = 1.2        # speech that began again gets this much longer to be ma
 # Talking over her: his voice made out this long over hers stops her ...
 INTERRUPT_S = 0.6
 OVER_HER_LIMIT = 0.35   # ... once it has sounded this much like him (a little stricter than usual)
+PLAINLY_HIS = 0.45      # ... and at once, from this (her own voice in the mic scored under 0.2)
 # Words a sentence doesn't end on, even with a full stop after them ("on", "for" and
 # "that" do: "Turn the lights on.").
 UNFINISHED_WORDS = set("and but or because cause cuz um uh uhm erm the a an my your our their if than".split())
@@ -406,17 +408,19 @@ class ActiveMode:
                 self._over_her()
 
     def _over_her(self) -> None:
-        """While she talks: once his voice has been made out over hers for INTERRUPT_S, she stops."""
+        """While she talks: once his voice has been made out over hers for INTERRUPT_S (or
+        at once, when it's plainly his), she stops."""
         if not self._his.talking:
             self._over_her_since = None
             return
         now = time.monotonic()
         if self._over_her_since is None:
             self._over_her_since = now
-            if self._her.get("his_from") is None:
-                self._her["his_from"] = len(self._his.scores or [])
+            if self._her.get("his_from") is None:   # (the check that made him out was his)
+                self._her["his_from"] = max(0, len(self._his.scores or []) - 1)
         held = now - self._over_her_since
-        if held >= INTERRUPT_S and self._his.best >= OVER_HER_LIMIT and not self._her.get("stopped"):
+        best = self._his.best
+        if (best >= PLAINLY_HIS or held >= INTERRUPT_S and best >= OVER_HER_LIMIT) and not self._her.get("stopped"):
             self._her["stopped"] = (now - self._her["from"], self._his.best, held)
             self._cut_off = True
             logger.info(f"🎧 he talked over her → she stops (his voice {self._his.best:.2f}, {held:.1f}s)")

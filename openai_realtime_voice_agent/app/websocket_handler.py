@@ -601,8 +601,14 @@ class WebSocketHandler:
         # Loudness of the reply audio for the avatar page (no-op without viewers).
         pipeline_components.append(AvatarTap())
 
-        pipeline_components.append(transport.output())
-        
+        output = transport.output()
+        if hasattr(output, "_write_audio_sleep") and isinstance(self._serializer, RawAudioSerializer):
+            self._serializer.skip_wait_when_dropped(output)
+        else:
+            logger.warning("⚠️ can't skip the wait for dropped audio (pipecat changed?): "
+                           "an interrupted reply's rest may still play")
+        pipeline_components.append(output)
+
         # Add context initializer if we have cached messages
         if context_initializer:
             pipeline_components.append(context_initializer)

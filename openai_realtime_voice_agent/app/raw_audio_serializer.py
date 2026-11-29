@@ -62,6 +62,23 @@ class RawAudioSerializer(FrameSerializer):
         # Optional no-arg predicate: while it returns True, reply audio is dropped
         # instead of sent (what's left of a reply the user woke the device over).
         self._drop_output = None
+        # Whether the last reply audio was dropped (see skip_wait_when_dropped).
+        self.dropped = False
+
+    def skip_wait_when_dropped(self, output) -> None:
+        """pipecat's output transport waits a chunk's playing time after sending each
+        chunk, so a reply goes out at the speed it's heard. It waits for dropped chunks
+        too: what was left of a reply took as long to drop as to play, and when the gate
+        opened again before it was all gone (her next answer starting), the rest of it
+        was played after all, ahead of that answer. Dropped audio isn't played, so
+        there's nothing to wait for: skip the wait, and the rest goes at once."""
+        wait = output._write_audio_sleep
+
+        async def wait_unless_dropped():
+            if not self.dropped:
+                await wait()
+
+        output._write_audio_sleep = wait_unless_dropped
 
     def set_output_gate(self, drop):
         """Register a predicate that says when to drop outgoing reply audio."""
@@ -197,7 +214,8 @@ class RawAudioSerializer(FrameSerializer):
         Other frames are not serialized (return empty bytes).
         """
         if isinstance(frame, OutputAudioRawFrame):
-            if self._drop_output is not None and self._drop_output():
+            self.dropped = self._drop_output is not None and bool(self._drop_output())
+            if self.dropped:
                 return b""
             audio_bytes = frame.audio
             logger.debug(f"📤 Serializing OutputAudioRawFrame: {len(audio_bytes)} bytes")
