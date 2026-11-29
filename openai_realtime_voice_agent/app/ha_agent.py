@@ -97,6 +97,11 @@ class HAConversationAgent:
         self._lock = asyncio.Lock()   # a turn and the diary request never overlap
         self._zone_known = False
 
+    @property
+    def conversation(self) -> str | None:
+        """The conversation going on, if any (for chat log lines written elsewhere)."""
+        return self._conversation_id
+
     async def ask(self, text: str, context: str, situation: str = "", kind: str = "speech", aside: str = "") -> str:
         """situation: what she's doing right now (also in context); repeated when it changes.
         kind: "speech" (what speech-to-text heard from Espen) or "unprompted" (an

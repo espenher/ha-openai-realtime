@@ -26,6 +26,7 @@ from app.persona import CONFIG as PERSONA, SECOND, STATE as PERSONA_STATE, TtsGa
 from app.avatar import HUB as AVATAR, AvatarTags, AvatarTap
 from app.avatar_body import TOUCH_NOTE_S, avatar_instructions, body_tag_action, describe_activity
 from app.ha_agent import MODE as AGENT_MODE, AgentReplies, HAConversationAgent
+from app import memory
 from app.active_mode import ACTIVE
 from app.mic_test import MIC_TEST
 from app.recent_mic import RECENT_MIC
@@ -1240,13 +1241,29 @@ class WebSocketHandler:
         async def _tell_device(value: str) -> None:
             await self.broadcast_json({"type": "phase", "value": value})
 
+        # He went on talking while she worked out her answer: drop it (active_mode.py
+        # then gives her all of it). What she'd been asked, or "" if it's too late.
+        async def _take_back_active_turn() -> str:
+            task = _agent_task["t"]
+            if task is None or task.done() or phase_emitter._current == "replying":
+                return ""
+            said, _agent_task["text"] = _agent_task["text"], ""
+            task.cancel()
+            await phase_emitter.force_idle("he went on talking")
+            return said
+
+        def _log_overheard(text: str) -> None:
+            memory.log_turn(ha_agent.conversation if ha_agent else None, "overheard", text, "", "")
+
         ACTIVE.connect(
             phase=lambda: phase_emitter._current,
             send_listening=lambda: _tell_device("listening"),
             send_idle=lambda: _tell_device("idle"),
             take_turn=_take_active_turn,
+            take_back=_take_back_active_turn,
             woken=_woken_while_active,
             page=AVATAR.send,
+            overheard=_log_overheard,
         )
 
         if self._serializer is not None:

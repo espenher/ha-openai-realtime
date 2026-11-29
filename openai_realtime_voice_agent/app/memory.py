@@ -270,8 +270,9 @@ _pruned_on = None
 
 def log_turn(conversation: str | None, kind: str, heard: str, hidden: str, reply: str) -> None:
     """One turn. kind: "speech" (what speech-to-text heard from Espen), "unprompted"
-    (something she was told to speak up about) or "diary" (the end-of-conversation
-    request). hidden: what was put in front of it, which Espen didn't say."""
+    (something she was told to speak up about), "diary" (the end-of-conversation
+    request) or "overheard" (active mode heard him but didn't ask her; no reply).
+    hidden: what was put in front of it, which Espen didn't say."""
     global _pruned_on
     try:
         MEMORY_DIR.mkdir(parents=True, exist_ok=True)

@@ -34,6 +34,8 @@
   .you .bubble { background: var(--you); align-self: flex-end; text-align: left; }
   .her .bubble { background: var(--her); align-self: flex-start; }
   .told .bubble, .diary .bubble { background: var(--note); align-self: flex-start; font-style: italic; }
+  .overheard { opacity: .6; }
+  .overheard .bubble { border: 1px dashed var(--line); background: transparent; }
   .tag { display: inline-block; font-size: 11px; font-style: normal; color: var(--accent); border: 1px solid var(--accent);
          border-radius: 10px; padding: 0 6px; margin: 0 2px; vertical-align: 1px; }
   details.hidden { align-self: stretch; font-size: 12px; color: var(--muted); }
@@ -83,6 +85,12 @@ function turnView(t) {
     box.append(el('div', { className: 'turn told' }, el('span', { className: 'who', textContent: `${time(t.at)} · diary request` }),
                   hiddenBlock(t.hidden, 'What she was asked')),
                el('div', { className: 'turn diary' }, el('span', { className: 'who', textContent: 'Her diary reply' }), withChips(t.reply || '')));
+    return box;
+  }
+  if (t.kind === 'overheard') {   // active mode heard him, but didn't ask her (she gets it with the next turn)
+    box.append(el('div', { className: 'turn you overheard' },
+      el('span', { className: 'who', textContent: `${time(t.at)} · you (overheard: not taken as said to her, no reply)` }),
+      el('div', { className: 'bubble', textContent: t.heard || '' })));
     return box;
   }
   const mine = t.kind === 'speech';

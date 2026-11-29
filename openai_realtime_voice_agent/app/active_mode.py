@@ -11,12 +11,18 @@ While it's on:
 - The mic doesn't go to OpenAI's realtime session. his_speech.py, on this machine, finds
   what Espen says by his voice print, and leaves everybody and everything else out. Only
   that is transcribed (transcribe.py).
-- What he says is for her if they've talked in the last ACTIVE_MODE_WINDOW_SECONDS, if it
-  has her name in it, or if it's a question. She gets it like any other turn, with a hidden
-  note on how likely it is to be for her (WHY), and may answer just [quiet] if it isn't.
-  The avatar page says when she heard him and stays silent.
-- The rest she isn't asked about. She gets the last few lines of it along with the next
-  turn (hidden, "not necessarily to you"); it doesn't count as having talked.
+- He's done when he's quiet for a moment (his_speech.py), and then a little longer
+  (_goes_on): longer still when his words sound unfinished ("... and", a trailing comma),
+  so a pause to think doesn't hand her half a thought. If he goes on while she's still
+  working out her answer, that answer is dropped and she gets all of it (take_back).
+- What he says is for her if he began saying it within ACTIVE_MODE_WINDOW_SECONDS of
+  their last exchange, if it has her name in it, if it's a question, or if it's more than
+  a few words within FOLLOW_UP_S of her last answer. She gets it like any other turn, with
+  a hidden note on how likely it is to be for her (WHY), and may answer just [quiet] if it
+  isn't. The avatar page says when she heard him and stays silent.
+- The rest she isn't asked about. It goes in the chat log as overheard, and she gets the
+  last few lines of it along with the next turn (hidden, "not necessarily to you"); it
+  doesn't count as having talked.
 
 Only with a Home Assistant agent answering for her (ha_agent.py). Needs his voice print,
 in VOICEPRINT (PUT /voiceprint on the avatar port; LolaMicTest/make_voiceprint.py).
@@ -50,14 +56,37 @@ TWICE_S = 6             # two stops within this end it
 WOKEN_S = 15            # what he says this long after the wake word is what he woke her for
 CLOSE = 0.15            # speech that isn't his but sounds this much like him is worth a log line
 BUSY_PIECES = 250       # this much mic audio waiting (4 s) means the models can't keep up
+FOLLOW_UP_S = 180       # after her last answer, more than a few words may still be for her ...
+FOLLOW_UP_WORDS = 6     # ... from this many words on
+# When he's done: after an utterance ends, he gets this long to go on before she's asked ...
+GRACE_S = 0.8
+UNFINISHED_S = 2.0      # ... this long when it sounds unfinished, or was cut off ("other voice", "too long")
+MAKE_OUT_S = 1.2        # speech that began again gets this much longer to be made out as his
+# Words a sentence doesn't end on, even with a full stop after them ("on", "for" and
+# "that" do: "Turn the lights on.").
+UNFINISHED_WORDS = set("and but or because cause cuz um uh uhm erm the a an my your our their if than".split())
 
 # Why what he said is taken to be for her, as she's told it along with his words.
 WHY = {
     "woken": "He woke you to say this: it's for you.",
     "name": "He said your name: answer him.",
     "talking": "You two were just talking: take it as said to you, unless it clearly isn't.",
+    "follow-up": ("You talked a few minutes ago, so this may carry on from that: answer if it does. If it's "
+                  "clearly said to someone else, or about a game or a video, [quiet]."),
     "question": "You two haven't talked for a bit, but it's a question: it may be for you.",
 }
+
+
+def sounds_unfinished(text: str) -> bool:
+    """Does it stop mid-thought? (A trailing comma or dash, "...", no full stop, or a last
+    word like "and".)"""
+    text = text.strip()
+    if not text:
+        return False
+    if text.endswith((",", "-", "–", "—", "...", "…")) or text[-1] not in ".?!\"'”’)":
+        return True
+    words = re.findall(r"[a-z']+", text.lower())
+    return bool(words) and words[-1] in UNFINISHED_WORDS
 
 TAG = re.compile(r"\[[^\]\n]{0,300}\]\s*")
 
@@ -86,6 +115,9 @@ class ActiveMode:
         self._deaf = False            # while she talks
         self._mic_at = 0.0            # when mic audio last came
         self._said: list[str] = []    # transcribed, while he goes on talking
+        self._said_from = 0.0         # when he began saying it
+        self._handed_over = False     # she's working out an answer to what he said (not talking yet)
+        self._replied_at = 0.0        # when her last answer (not [quiet]) ended
         self._why = ""                # why his last words are for her (a key of WHY)
         self._overheard: deque = deque(maxlen=OVERHEARD_LINES)   # (when, text)
         self._window_until = 0.0      # until when what he says is taken to be for her
@@ -120,12 +152,15 @@ class ActiveMode:
         logger.info(f"🎧 active mode's models loaded (voice check {took[0]:.0f} ms, end of turn {took[1]:.0f} ms); "
                     + (f"{len(voice.known)} voice prints" if voice.known is not None else "no voice print yet"))
 
-    def connect(self, *, phase, send_listening, send_idle, take_turn, woken, page) -> None:
+    def connect(self, *, phase, send_listening, send_idle, take_turn, take_back, woken, page, overheard) -> None:
         """phase(): her current phase. send_listening(), send_idle(): async, to the device.
         take_turn(text): async, she gets what he said; False if she can't now.
-        woken(): async, the wake word was said. page(message): to the avatar pages."""
+        take_back(): async, drops the answer she's working out; what she'd been asked ("" if
+        it was too late). woken(): async, the wake word was said. page(message): to the
+        avatar pages. overheard(text): what he said that she isn't asked about (chat log)."""
         self._phase, self._send_listening, self._send_idle = phase, send_listening, send_idle
-        self._take_turn, self._on_woken, self._page = take_turn, woken, page
+        self._take_turn, self._take_back, self._on_woken = take_turn, take_back, woken
+        self._page, self._log_overheard = page, overheard
         self._window_s = _seconds("ACTIVE_MODE_WINDOW_SECONDS", 45)
         self._minutes = _seconds("ACTIVE_MODE_MINUTES", 30)
 
@@ -158,6 +193,7 @@ class ActiveMode:
         self._audio.put_nowait(None)
         self._deaf = self._phase() == "replying"
         self._said, self._why, self._quiet, self._looking = [], "", False, False
+        self._handed_over = False
         self._overheard.clear()
         self._heard_at, self._window_until, self._mic_at = now, now + self._window_s, now
         self._tasks = [asyncio.create_task(self._keep_on(job)) for job in (self._listen, self._answer, self._watch)]
@@ -206,16 +242,18 @@ class ActiveMode:
         if not self.on:
             return value
         if value == "replying":
-            self._deaf = True
+            self._deaf, self._handed_over = True, False
             self._audio.put_nowait(None)
         elif value == "idle":   # her turn is over: back to listening
             now = self._mic_at = time.monotonic()
-            self._deaf = False
-            self._audio.put_nowait(None)
+            if self._deaf:   # (not when an answer was dropped: he may be talking right now)
+                self._audio.put_nowait(None)
+            self._deaf, self._handed_over = False, False
             if self._quiet:
                 self._window_until = min(self._window_until, self._window_before)
             else:
                 self._window_until, self._lenient_until = now + self._window_s, now + LENIENT_S
+                self._replied_at = now
             self._quiet = self._looking = False
             return "listening"
         return value
@@ -315,13 +353,26 @@ class ActiveMode:
                 continue
             for event in found:
                 if isinstance(event, Utterance):
+                    event.started = time.monotonic() - (self._his.heard - event.at) / RATE
                     logger.info(f"🎧 Espen, {event.seconds:.1f}s (voice {event.score:.2f}, {event.ended})")
                     self._utterances.put_nowait(event)
                 elif isinstance(event, Unknown):
                     if event.score >= CLOSE:
                         logger.info(f"🎧 not Espen's voice, {event.seconds:.1f}s (voice {event.score:.2f})")
-                elif time.monotonic() < self._window_until and self._phase() in (None, "idle"):
-                    self._look(True)
+                else:   # he began talking
+                    if self._handed_over and self._his.talking:   # (still going: not just an "mm")
+                        asyncio.create_task(self._went_on())
+                    if time.monotonic() < self._window_until and self._phase() in (None, "idle"):
+                        self._look(True)
+
+    async def _went_on(self) -> None:
+        """He goes on talking while she works out her answer: drop it, and give her all of it."""
+        self._handed_over = False
+        said = await self._take_back()
+        if said:
+            logger.info("🎧 he went on talking → her answer is dropped, she gets all of it")
+            self._said.insert(0, said)
+            self._page({"type": "phase", "value": "listening"})
 
     async def _answer(self) -> None:
         while True:
@@ -335,43 +386,72 @@ class ActiveMode:
 
     async def _take(self, utterance: Utterance) -> None:
         self._heard_at = time.monotonic()
+        if not self._said:
+            self._said_from = utterance.started or self._heard_at
         started = time.perf_counter()
         text = await transcribe(utterance.audio)
         took = time.perf_counter() - started
         if any(c.isalpha() for c in text):
             self._said.append(text)
-        if self._his.talking or not self._utterances.empty():
+        if await self._goes_on(utterance, text):
             return   # he's going on: all of it then
         text, self._said = " ".join(self._said), []
         if not text:
             self._look(False)
             return
-        why = self._for_her(text)
+        why = self._for_her(text, self._said_from)
         if not why:
             logger.info(f"🎧 not for her ({len(text.split())} words, transcribed in {took:.1f}s)")
-            self._overheard.append((time.monotonic(), text))
-            self._look(False)
+            self._overhear(text)
             self._page({"type": "heard", "value": "not for her"})
             return
         logger.info(f"🎧 for her ({why}; {len(text.split())} words, transcribed in {took:.1f}s)")
         self._why = why
         self._window_before = self._window_until
         self._window_until = time.monotonic() + self._window_s
-        if not await self._take_turn(text):
+        if await self._take_turn(text):
+            self._handed_over = self._phase() != "replying"
+        else:
             self._why = ""
-            self._overheard.append((time.monotonic(), text))
-            self._look(False)
+            self._overhear(text)
 
-    def _for_her(self, text: str) -> str:
-        """Why it's for her (a key of WHY); "" if it isn't."""
-        now = time.monotonic()
-        if now - self._woken_at < WOKEN_S:
+    async def _goes_on(self, utterance: Utterance, text: str) -> bool:
+        """Is he going on? He gets a moment after he stops (longer when it sounds
+        unfinished), and speech that began again gets the time to be made out as his."""
+        wait = UNFINISHED_S if utterance.ended in ("other voice", "too long") or sounds_unfinished(text) else GRACE_S
+        ended_at = utterance.started + utterance.seconds
+        until, extended = ended_at + wait, False
+        while True:
+            if self._his.talking or not self._utterances.empty():
+                return True
+            now = time.monotonic()
+            if now >= until:
+                if extended or not self._his.went_on(utterance):
+                    return False
+                until, extended = now + MAKE_OUT_S, True
+            await asyncio.sleep(0.05)
+
+    def _overhear(self, text: str) -> None:
+        self._overheard.append((time.monotonic(), text))
+        self._look(False)
+        try:
+            self._log_overheard(text)
+        except Exception as e:
+            logger.warning(f"🎧 couldn't log what she overheard: {e!r}")
+
+    def _for_her(self, text: str, spoke_at: float) -> str:
+        """Why it's for her (a key of WHY); "" if it isn't. spoke_at: when he began saying it."""
+        if spoke_at - self._woken_at < WOKEN_S:
             return "woken"
         if self._name().search(text):
             return "name"
-        if now < self._window_until:
+        if spoke_at < self._window_until:
             return "talking"
-        return "question" if text.rstrip(" \"'”’)").endswith("?") else ""
+        if text.rstrip(" \"'”’)").endswith("?"):
+            return "question"
+        if spoke_at - self._replied_at < FOLLOW_UP_S and len(text.split()) >= FOLLOW_UP_WORDS:
+            return "follow-up"
+        return ""
 
     @staticmethod
     def _name() -> re.Pattern:

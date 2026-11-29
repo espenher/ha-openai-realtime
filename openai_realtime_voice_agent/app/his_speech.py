@@ -49,6 +49,9 @@ class Utterance:
     seconds: float       # of speech, from its beginning to its end
     score: float         # how much it sounds like him, at best
     ended: str           # "finished", "long pause", "other voice" or "too long"
+    end: int = 0         # where it ended, in samples
+    since_reset: int = 0     # which stretch between resets it's from (see HisSpeech.went_on)
+    started: float = 0.0     # when it began, in time.monotonic() (active_mode.py sets it)
 
 
 @dataclass
@@ -62,10 +65,12 @@ class HisSpeech:
     def __init__(self, detector: SpeechDetector, voice: VoicePrint, turn_end: TurnEnd) -> None:
         self._detector, self._voice, self._turn_end = detector, voice, turn_end
         self.lenient = False
+        self._resets = 0
         self.reset()
 
     def reset(self) -> None:
         """Forget what was heard so far."""
+        self._resets += 1
         self._detector.reset()
         self._kept = np.zeros(0, np.float32)
         self._kept_from = 0        # which sample _kept starts at
@@ -85,6 +90,15 @@ class HisSpeech:
     @property
     def talking(self) -> bool:
         return self._begin is not None
+
+    @property
+    def heard(self) -> int:
+        """Samples heard since the last reset."""
+        return self._now
+
+    def went_on(self, utterance: Utterance) -> bool:
+        """Has there been speech (anyone's, not yet made out) since the utterance ended?"""
+        return utterance.since_reset == self._resets and self._until > utterance.end + int(0.1 * RATE)
 
     def feed(self, audio: np.ndarray) -> list:
         found: list = []
@@ -165,7 +179,7 @@ class HisSpeech:
     def _finish(self, how: str, end: int, found: list) -> None:
         spare = int(BEFORE_S * RATE)
         audio = self._piece(self._begin - spare, min(end + spare, self._now))
-        found.append(Utterance(audio, self._begin, (end - self._begin) / RATE, self._best, how))
+        found.append(Utterance(audio, self._begin, (end - self._begin) / RATE, self._best, how, end, self._resets))
         self._begin, self._best, self._ended = None, 0.0, True
         if self._speech:   # somebody is still talking: a stretch of its own
             self._from, self._ended, self._asked, self._closest = end, False, False, 0.0
