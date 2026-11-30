@@ -20,6 +20,7 @@ from app.phase_emitter import TURN_LIVENESS, STALE_AUDIO
 from app.persona import CONFIG as PERSONA, SECOND as PERSONA_SECOND, STATE as PERSONA_STATE
 from app.active_mode import ACTIVE
 from app.pc_link import PC_LINK
+from app.work_status import WORK
 from app.transcribe import PROMPT as TRANSCRIPTION_PROMPT
 from app.avatar import HUB as AVATAR
 from app.avatar_body import avatar_tool_definitions, create_avatar_tool_handlers
@@ -959,6 +960,8 @@ class Application:
                         logger.info("📣 Listening for jarvis_announce events")
                         # script.look_at_screen: she looks at his PC's screen (pc_link.py)
                         await ws.send_json({"id": 5, "type": "subscribe_events", "event_type": "lola_look"})
+                        # script.tell_my_work: something for her work self on his PC (work_status.py)
+                        await ws.send_json({"id": 6, "type": "subscribe_events", "event_type": "lola_work_message"})
                         if PERSONA.second_available:
                             await ws.send_json({
                                 "id": 2,
@@ -982,6 +985,10 @@ class Application:
                             if data.get("id") == 5:
                                 look = (data.get("event") or {}).get("data") or {}
                                 asyncio.create_task(PC_LINK.on_look_event(look, token))
+                                continue
+                            if data.get("id") == 6:
+                                message = (data.get("event") or {}).get("data") or {}
+                                asyncio.create_task(WORK.on_message_event(message, token))
                                 continue
                             if data.get("id") == 3:
                                 wake_word = ((data.get("event") or {}).get("data") or {}).get("wake_word")

@@ -14,6 +14,9 @@ conversation, marked as not coming from the user. If what she's doing changes
 during a conversation (she sat down by herself, say), the next turn starts with a
 line saying so.
 
+What she's doing in Lola Work on his PC (work_status.py) rides along too: in front of
+each new conversation, and as an update line when it changes mid-conversation.
+
 Her memory (memory.py) rides along: each new conversation also gets the time,
 her notes and her recent diary; every turn goes in the chat log; and when a
 conversation has been quiet for CONVERSATION_IDLE_S she's asked, in that same
@@ -37,6 +40,7 @@ from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
 from app import memory
 from app.active_mode import is_quiet
+from app.work_status import WORK
 from app.persona import CONFIG as PERSONA, SECOND, STATE as PERSONA_STATE
 
 logger = logging.getLogger(__name__)
@@ -92,6 +96,7 @@ class HAConversationAgent:
         self._conversation_id: str | None = None
         self._last = 0.0
         self._told = ""   # the situation she was last told about
+        self._told_work = ""   # the work status she was last told about
         self._espen_spoke = False   # this conversation had a turn from him (not only announcements)
         self._ending: asyncio.Task | None = None
         self._lock = asyncio.Lock()   # a turn and the diary request never overlap
@@ -112,13 +117,20 @@ class HAConversationAgent:
         async with self._lock:
             new = self._conversation_id is None or time.monotonic() - self._last > CONVERSATION_IDLE_S
             hidden = ""
+            work = WORK.text()   # what she's doing in Lola Work on his PC, if anything (work_status.py)
+            work_sig = WORK.signature()
             if new:
-                full = "\n\n".join(filter(None, [context.strip(), memory.context()]))
+                full = "\n\n".join(filter(None, [context.strip(), memory.context(), work]))
                 hidden = "(Context for you, not said by the user; don't mention it.)\n" + full + "\n(End of context.)\n\n"
                 self._espen_spoke = False
-            elif situation and situation != self._told:
-                hidden = f"(Right now, not said by the user: {situation})\n\n"
+            else:
+                if situation and situation != self._told:
+                    hidden = f"(Right now, not said by the user: {situation})\n\n"
+                if work_sig != self._told_work:
+                    hidden += (f"(Update on your work at his PC, not said by the user:\n{work})\n\n" if work
+                               else "(Your work at his PC is over for now.)\n\n")
             self._told = situation
+            self._told_work = work_sig
             hidden += aside
             t0 = time.monotonic()
             data = await self._send(hidden + text, None if new else self._conversation_id)

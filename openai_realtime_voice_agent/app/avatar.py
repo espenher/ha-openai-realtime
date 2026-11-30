@@ -55,6 +55,7 @@ from app.active_mode import ACTIVE
 from app.mic_test import MIC_TEST
 from app.pc_link import PC_LINK
 from app.persona import CONFIG as PERSONA
+from app.work_status import WORK
 
 logger = logging.getLogger(__name__)
 
@@ -195,6 +196,9 @@ class AvatarHub:
         app.router.add_get("/work/memory", work_memory.get_memory)   # Lola Work: see work_memory.py
         app.router.add_post("/work/notes", work_memory.post_notes)
         app.router.add_post("/work/diary", work_memory.post_diary)
+        app.router.add_post("/work/status", WORK.handle_status)       # Lola Work ↔ voice Lola: work_status.py
+        app.router.add_get("/work/inbox", WORK.handle_inbox)
+        app.router.add_post("/work/show", WORK.handle_show)
         app.router.add_get("/ws", self._ws)
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
@@ -355,7 +359,7 @@ class AvatarHub:
                     settling[path] = stamp
                     continue
                 seen[path] = stamp
-                if n == 1:
+                if n == 1 and time.monotonic() - WORK.shown_at >= 5:   # (Lola Work's pictures log themselves)
                     logger.info("👁 she's looking " + ("at his screen" if time.monotonic() - PC_LINK.looked_at < 5
                                                        else "through the camera"))
                 self.send({"type": "look", "frame": n, "v": int(stamp * 1000)})
