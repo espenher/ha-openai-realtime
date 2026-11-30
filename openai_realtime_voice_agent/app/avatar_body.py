@@ -28,6 +28,7 @@ import struct
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
+from app import room_publish
 from app.active_mode import ACTIVE
 from app.avatar import HUB, MEDIA_DIRS, UPLOAD_DIR, avatar_actions, load_layout, save_layout
 from app.persona import CONFIG as PERSONA
@@ -66,7 +67,13 @@ def colour_name(hex_: str) -> str:
 
 
 def second_model() -> Path | None:
-    """The second persona's model file: the one set in the options, else the .vrm whose name contains her name."""
+    """The second persona's model file: the one she published herself from Lola Work
+    (room_publish.py), else the one set in the options, else the .vrm whose name contains her name."""
+    published = room_publish.her_model_choice()
+    if published:
+        for directory in MEDIA_DIRS:
+            if (directory / published).is_file():
+                return directory / published
     if PERSONA.second_model_file:
         for directory in MEDIA_DIRS:
             if (directory / PERSONA.second_model_file).is_file():
@@ -346,6 +353,10 @@ def avatar_instructions(for_agent: bool = False) -> str:
                          + "; ".join(([f"take off or put on your {_and(clothes)}"] if clothes else [])
                                      + [f"your {part} ({_option_words(options)})" for part, options in colours.items()])
                          + ". The rest of your outfit stays as it is.")
+    extras = room_publish.plugin_tags()   # what her room plugins added (room_publish.py)
+    if extras:
+        parts.append("\n\nMore things you can do in your room, with a tag where you do it: "
+                     + "; ".join(f"[{tag}]" + (f" ({what})" if what else "") for tag, what in extras) + ".")
     if character.get("room"):
         parts.append("\n\nYour room: " + character["room"].strip())
 

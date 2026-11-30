@@ -50,7 +50,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
-from app import memory, work_memory
+from app import memory, room_publish, work_memory
 from app.active_mode import ACTIVE
 from app.mic_test import MIC_TEST
 from app.pc_link import PC_LINK
@@ -199,6 +199,14 @@ class AvatarHub:
         app.router.add_post("/work/status", WORK.handle_status)       # Lola Work ↔ voice Lola: work_status.py
         app.router.add_get("/work/inbox", WORK.handle_inbox)
         app.router.add_post("/work/show", WORK.handle_show)
+        app.router.add_get("/work/model", room_publish.get_model)    # her model and room plugins: room_publish.py
+        app.router.add_put("/work/model/{name}", room_publish.put_model)
+        app.router.add_post("/work/model/undo", room_publish.undo_model)
+        app.router.add_get("/plugins", room_publish.list_plugins)
+        app.router.add_get("/plugins/{name}.js", room_publish.get_plugin)
+        app.router.add_put("/work/plugins/{name}", room_publish.put_plugin)
+        app.router.add_post("/work/plugins/{name}/undo", room_publish.undo_plugin)
+        app.router.add_delete("/work/plugins/{name}", room_publish.delete_plugin)
         app.router.add_get("/ws", self._ws)
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
@@ -304,9 +312,11 @@ class AvatarHub:
 
     async def _get_actions(self, request: web.Request) -> web.Response:
         # "persona": whose replies carry the tags (the page only applies them to that character);
-        # "model": her avatar file when set in the options (else the page matches it by name).
+        # "model": her avatar file: the one she published (room_publish.py), else the one in the
+        # options (else the page matches it by name).
+        model = room_publish.her_model_choice() or PERSONA.second_model_file or None
         return web.json_response({"actions": avatar_actions(), "defaults": DEFAULT_ACTIONS,
-                                  "persona": PERSONA.second_name, "model": PERSONA.second_model_file or None})
+                                  "persona": PERSONA.second_name, "model": model})
 
     async def _put_layout(self, request: web.Request) -> web.Response:
         try:

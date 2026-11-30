@@ -2456,10 +2456,60 @@ async function boot() {
   }
   try { await loadLayout(); } catch (e) { console.warn('layout', e); }
   try { await loadBook(); } catch (e) { console.warn('book', e); }
+  await loadPlugins();
   if (!vrms.length) setStatus('No .vrm models uploaded yet.');
   else setStatus(`${characters.size} model(s), ${animations.length} animation(s). Waiting for the assistant…`);
   if (params.get('edit') === '1') setEditing(true);
   connect();
+}
+
+// ---------- room plugins ----------
+// Small modules Lola publishes from Lola Work (the add-on's room_publish.py): files/plugins/<name>.js,
+// loaded at startup unless the URL says ?plugins=0. Each exports a function that gets `room`:
+//   room.THREE, room.scene, room.camera, room.renderer
+//   room.model / room.vrm      her current model (its scene / its three-vrm object), or null
+//   room.characters            every loaded model: file name -> character
+//   room.onTag(tag, fn)        fn(character, tag) when her reply has [tag]; return true to stop
+//                              the room's own handling of it
+//   room.onPhase(fn)           fn(phase): "listening" | "thinking" | "replying" | "idle"
+//   room.onFrame(fn)           fn(dt) every frame
+//   room.log(...)              console, marked with the plugin's name
+// A plugin that throws is skipped; the rest of the room carries on.
+const pluginTags = new Map(), pluginPhases = [], pluginFrames = [];
+async function loadPlugins() {
+  if (params.get('plugins') === '0') { console.info('room plugins: off (?plugins=0)'); return; }
+  let list = [];
+  try { list = await (await fetch('plugins', { cache: 'no-store' })).json(); } catch { return; }
+  for (const p of list) {
+    const tag = `[plugin ${p.name}]`;
+    const room = {
+      THREE, scene, camera, renderer, characters,
+      get vrm() { return active?.vrm || null; },
+      get model() { return active?.vrm?.scene || null; },
+      onTag(t, fn) { const k = normTag(t); pluginTags.set(k, [...(pluginTags.get(k) || []), { fn, tag }]); },
+      onPhase(fn) { pluginPhases.push({ fn, tag }); },
+      onFrame(fn) { pluginFrames.push({ fn, tag }); },
+      log: (...a) => console.log(tag, ...a),
+    };
+    try {
+      const mod = await import(`plugins/${encodeURIComponent(p.name)}.js?v=${p.version}`);
+      await mod.default?.(room);
+      console.info('room plugin loaded:', p.name);
+    } catch (e) { console.warn('room plugin failed:', p.name, e); }
+  }
+}
+function pluginTag(ch, tag) {
+  let handled = false;
+  for (const { fn, tag: who } of pluginTags.get(normTag(tag)) || []) {
+    try { handled = fn(ch, tag) === true || handled; } catch (e) { console.warn(who, e); }
+  }
+  return handled;
+}
+function pluginPhase(phase) {
+  for (const { fn, tag } of pluginPhases) try { fn(phase); } catch (e) { console.warn(tag, e); }
+}
+function pluginFrame(dt) {
+  for (const { fn, tag } of pluginFrames) try { fn(dt); } catch (e) { console.warn(tag, e); }
 }
 
 // ---------- moods, gestures and gaze ----------
@@ -2497,6 +2547,7 @@ async function loadCatalogue() {
   workActions = null;
 }
 function onTag(ch, tag) {
+  if (pluginTag(ch, tag)) return;
   if (activityTag(ch, normTag(tag))) return;
   const action = findAction(tag) || findAction(MOOD_ALIASES[normTag(tag)]);
   if (!action) return;
@@ -2634,6 +2685,7 @@ function onMessage(msg) {
     case 'phase':
       quietSince = now;
       lastPhase = msg.value;
+      pluginPhase(msg.value);
       if (active) playFor(active, phaseAnimation(msg.value));
       if (active && msg.value !== 'replying' && active.moodUntil === Infinity) active.moodUntil = now + MOOD_HOLD;
       break;
@@ -2652,6 +2704,7 @@ function onMessage(msg) {
     }
     case 'interrupt': envelope.length = 0; break;
     case 'look': monitor.look(msg); break;
+    case 'reload': if (!editing) setTimeout(() => location.reload(), 500); break;   // her model or plugins changed
     case 'layout':
       if (!editing) loadLayout();
       else mergeBodyState().catch(e => console.warn('layout', e));
@@ -2717,6 +2770,7 @@ renderer.setAnimationLoop(() => {
   mouth += (target - mouth) * (target > mouth ? 0.55 : 0.25);
 
   roomMixer?.update(dt);
+  pluginFrame(dt);
   if (editing || freeLook) orbit.update();
   if (!editing) shots.update(dt, now);   // held in free look: it only keeps track then
   updateSpotItems();
