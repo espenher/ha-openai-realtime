@@ -50,7 +50,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
-from app import memory
+from app import memory, work_memory
 from app.active_mode import ACTIVE
 from app.mic_test import MIC_TEST
 from app.pc_link import PC_LINK
@@ -192,6 +192,9 @@ class AvatarHub:
         app.router.add_put("/voiceprint", self._put_voiceprint)
         app.router.add_get("/pc/wait", PC_LINK.handle_wait)      # his PC (LolaPC): see pc_link.py
         app.router.add_post("/pc/reply", PC_LINK.handle_reply)
+        app.router.add_get("/work/memory", work_memory.get_memory)   # Lola Work: see work_memory.py
+        app.router.add_post("/work/notes", work_memory.post_notes)
+        app.router.add_post("/work/diary", work_memory.post_diary)
         app.router.add_get("/ws", self._ws)
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
