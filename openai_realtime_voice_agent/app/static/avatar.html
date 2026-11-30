@@ -2492,7 +2492,8 @@ async function loadPlugins() {
       log: (...a) => console.log(tag, ...a),
     };
     try {
-      const mod = await import(`plugins/${encodeURIComponent(p.name)}.js?v=${p.version}`);
+      // ("./": without it the browser takes the path for a package name and refuses)
+      const mod = await import(`./plugins/${encodeURIComponent(p.name)}.js?v=${p.version}`);
       await mod.default?.(room);
       console.info('room plugin loaded:', p.name);
     } catch (e) { console.warn('room plugin failed:', p.name, e); }
