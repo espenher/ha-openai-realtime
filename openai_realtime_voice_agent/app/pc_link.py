@@ -95,10 +95,15 @@ class PCLink:
 
     async def look(self, what: str) -> dict:
         """Ask the PC for frames and save them as the look files. Returns what the script is told."""
+        result, _ = await self.look_with_frames(what)
+        return result
+
+    async def look_with_frames(self, what: str) -> tuple[dict, list[bytes]]:
+        """look(), plus the JPEG frames themselves (her direct brain sees them, claude_brain.py)."""
         if what not in WHAT:
             what = "screen"
         if not self.connected:
-            return {"ok": False, "what": what, "reason": "His PC app (LolaPC) isn't running, so you can't see his screen."}
+            return {"ok": False, "what": what, "reason": "His PC app (LolaPC) isn't running, so you can't see his screen."}, []
         now = time.monotonic()
         ago = now - self._spoke_at if now - self._spoke_at < SPOKE_S else 0.0
         job_id = next(self._ids)
@@ -109,22 +114,22 @@ class PCLink:
             reply = await asyncio.wait_for(future, REPLY_S)
         except asyncio.TimeoutError:
             self._replies.pop(job_id, None)
-            return {"ok": False, "what": what, "reason": "His PC didn't answer in time."}
+            return {"ok": False, "what": what, "reason": "His PC didn't answer in time."}, []
         if reply.get("error"):
             logger.info(f"🖥️ she couldn't look at his screen: {reply['error']}")
-            return {"ok": False, "what": what, "reason": str(reply["error"])}
+            return {"ok": False, "what": what, "reason": str(reply["error"])}, []
         try:
             frames = [base64.b64decode(f) for f in reply.get("frames") or []][:len(self.files)]
         except (ValueError, TypeError):
             frames = []
         if not frames:
-            return {"ok": False, "what": what, "reason": "No pictures came from his PC."}
+            return {"ok": False, "what": what, "reason": "No pictures came from his PC."}, []
         await asyncio.to_thread(self._save, frames)
         self.looked_at = time.monotonic()
         logger.info(f"🖥️ she looks at his screen: {what} ({len(frames)} frame(s)"
                     + (f", from {ago:.1f}s back" if what == "just_happened" else "") + ")")
         return {"ok": True, "what": what, "frames": len(frames),
-                "app": str(reply.get("app") or ""), "title": str(reply.get("title") or "")}
+                "app": str(reply.get("app") or ""), "title": str(reply.get("title") or "")}, frames
 
     def _save(self, frames: list[bytes]) -> None:
         for path, jpeg in zip(self.files, frames):

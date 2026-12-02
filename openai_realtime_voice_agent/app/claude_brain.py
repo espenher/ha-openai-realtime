@@ -1,0 +1,543 @@
+"""Lola's direct brain: a trial next to her Home Assistant agent.
+
+Normally her replies come from her Home Assistant conversation agent (ha_agent.py): the
+add-on hands it text and Home Assistant calls Claude. This brain calls Claude itself,
+with the same prompt, model settings and Home Assistant tools, so the two can be
+compared. What it adds: she really sees. A look at Espen's screen puts the pictures
+themselves in front of her, not another model's description of them.
+
+It's a subclass of the agent, so the conversation logic is the same (the context in
+front of each new conversation, the update lines, her chat log and diary); only
+_send(), the part that gets an answer, differs.
+
+Where things come from, read again whenever a conversation starts:
+  - her prompt and model settings: her Home Assistant agent's own settings, read from
+    Home Assistant's config folder (mapped read-only), so editing them in Home Assistant
+    changes both brains. The prompt is never logged, only its length.
+  - her Home Assistant tools and their instructions: Home Assistant's MCP server, for the
+    same LLM API(s) her agent uses (/api/mcp/<api>).
+  - the API key: the add-on option lola_brain_api_key.
+
+Used only while its switch (lola_brain_switch, default input_boolean.lola_direct_brain)
+is on. If it fails before she has used a Home Assistant tool, her agent answers that
+turn instead (Brains, below). Switched off, everything works exactly as before.
+
+Pictures stay in her conversation for PICTURE_TURNS of her turns, then make way for a
+note that she saw something there (each later turn sends the whole conversation again,
+pictures included).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+import os
+import pathlib
+import re
+import time
+import uuid
+from contextlib import AsyncExitStack
+from dataclasses import dataclass, field
+from typing import Any
+
+import aiohttp
+
+from app import memory
+from app.ha_agent import HA_API, HAConversationAgent, _headers
+from app.pc_link import PC_LINK, WHAT as LOOK_KINDS
+from app.persona import CONFIG as PERSONA
+
+logger = logging.getLogger(__name__)
+
+STORAGE = pathlib.Path(os.environ.get("HA_STORAGE_DIR", "/homeassistant/.storage"))
+MCP_BASE = os.environ.get("LOLA_BRAIN_MCP_BASE", "http://supervisor/core/api/mcp")
+SWITCH = os.environ.get("LOLA_BRAIN_SWITCH") or "input_boolean.lola_direct_brain"
+API_KEY_ENV = "LOLA_BRAIN_API_KEY"
+BASE_URL_ENV = "LOLA_BRAIN_BASE_URL"   # only for tests against a stand-in API
+
+MAX_ROUNDS = 10          # model calls in one turn, tool use in between (as Home Assistant's agent)
+PICTURE_TURNS = 3        # her turns a look's pictures stay in the conversation
+REQUEST_TIMEOUT_S = 30   # an answer later than this is no use to a voice; her agent takes over
+USER_NAME = "Supervisor"   # who Home Assistant sees asking (the add-on's token), for {{ user_name }}
+
+# Home Assistant's own values for agent settings that were never changed
+# (homeassistant/components/anthropic/const.py DEFAULT, 2026.9) and its prompt for an
+# agent without one (helpers/llm.py DEFAULT_INSTRUCTIONS_PROMPT).
+HA_DEFAULTS: dict[str, Any] = {
+    "chat_model": "claude-haiku-4-5",
+    "code_execution": False,
+    "max_tokens": 3000,
+    "prompt_caching": "prompt",
+    "thinking_budget": 1024,
+    "thinking_effort": "low",
+    "tool_search": False,
+    "web_fetch": False,
+    "web_fetch_max_uses": 5,
+    "web_search": False,
+    "user_location": False,
+    "web_search_max_uses": 5,
+}
+HA_DEFAULT_PROMPT = ("You are a voice assistant for Home Assistant.\n"
+                     "Answer questions about the world truthfully.\n"
+                     "Respond simply and to the point in plain text.\n")
+
+LOOK_TOOL_NAME = "look_at_screen"   # replaces Home Assistant's script of that name
+LOOK_TOOL = {
+    "name": LOOK_TOOL_NAME,
+    "description": (
+        "Look at Espen's PC screen (his screen app, Lola PC, sends the pictures). You see the "
+        "pictures yourself. what: 'screen' for his screen right now; 'just_happened' for the "
+        "few seconds before he started talking (for \"did you see that?\"); 'pointer' for a "
+        "close-up of what his mouse pointer is on (\"look at this\")."),
+    "input_schema": {
+        "type": "object",
+        "properties": {"what": {"type": "string", "enum": list(LOOK_KINDS)}},
+        "required": ["what"],
+    },
+}
+PICTURE_GONE = "(You saw this earlier; the picture itself is no longer in front of you.)"
+
+
+# ---------- her agent's settings (Home Assistant's config folder) ----------
+
+@dataclass
+class AgentSettings:
+    prompt: str                  # never logged
+    options: dict[str, Any]      # model settings, Home Assistant's defaults filled in
+    apis: list[str] = field(default_factory=list)   # the LLM APIs her agent uses (its tools)
+
+    @property
+    def model(self) -> str:
+        return str(self.options.get("chat_model") or HA_DEFAULTS["chat_model"])
+
+
+def _storage(name: str) -> dict:
+    return json.loads((STORAGE / name).read_text(encoding="utf-8"))
+
+
+def read_agent_settings(agent_id: str) -> AgentSettings:
+    """Her Home Assistant agent's prompt, model settings and LLM APIs. agent_id is the
+    agent's entity (conversation.…) or, the older way, its config entry id."""
+    entry_id, subentry_id = agent_id, None
+    if "." in agent_id:
+        for entity in _storage("core.entity_registry")["data"]["entities"]:
+            if entity.get("entity_id") == agent_id:
+                entry_id, subentry_id = entity.get("config_entry_id"), entity.get("config_subentry_id")
+                break
+        else:
+            raise LookupError(f"{agent_id} isn't in Home Assistant's entity registry")
+    entry = next((e for e in _storage("core.config_entries")["data"]["entries"]
+                  if e.get("entry_id") == entry_id), None)
+    if entry is None or entry.get("domain") != "anthropic":
+        raise LookupError(f"{agent_id} isn't a Claude (Anthropic) agent")
+    talks = [s for s in entry.get("subentries") or [] if s.get("subentry_type") == "conversation"]
+    sub = next((s for s in talks if s.get("subentry_id") == subentry_id), None)
+    if sub is None and subentry_id is None and talks:
+        sub = talks[0]
+    if sub is None:
+        raise LookupError(f"couldn't find the settings of {agent_id}")
+    data = dict(sub.get("data") or {})
+    prompt = str(data.pop("prompt", "") or "")
+    apis = data.pop("llm_hass_api", None) or []
+    if isinstance(apis, str):
+        apis = [apis]
+    return AgentSettings(prompt=prompt, options=HA_DEFAULTS | data, apis=[str(a) for a in apis])
+
+
+# ---------- her Home Assistant tools (Home Assistant's MCP server) ----------
+
+def _tool_name(name: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_-]", "_", name)[:128] or "tool"
+
+
+class HATools:
+    """Her Home Assistant tools for one turn: one MCP session per LLM API her agent uses."""
+
+    def __init__(self, apis: list[str]) -> None:
+        self.apis = apis
+        self.schemas: list[dict] = []
+        self._by_name: dict[str, tuple[Any, str]] = {}   # name she uses → (session, MCP name)
+        self._sessions: dict[str, Any] = {}
+        self._stack = AsyncExitStack()
+
+    async def __aenter__(self) -> "HATools":
+        import httpx
+        from mcp import ClientSession
+        from mcp.client import streamable_http
+        headers = {"Authorization": f"Bearer {os.environ.get('SUPERVISOR_TOKEN', '')}"}
+        try:
+            http = None
+            if hasattr(streamable_http, "streamable_http_client"):   # newer mcp
+                http = await self._stack.enter_async_context(httpx.AsyncClient(
+                    headers=headers, timeout=httpx.Timeout(20.0, read=120.0), follow_redirects=True))
+            for api in self.apis:
+                url = f"{MCP_BASE}/{api}"
+                read, write, _ = await self._stack.enter_async_context(
+                    streamable_http.streamable_http_client(url, http_client=http) if http is not None
+                    else streamable_http.streamablehttp_client(url, headers=headers, timeout=20))
+                session = await self._stack.enter_async_context(ClientSession(read, write))
+                await session.initialize()
+                self._sessions[api] = session
+                for tool in (await session.list_tools()).tools:
+                    name = _tool_name(tool.name)
+                    if name in self._by_name:
+                        name = _tool_name(f"{api}__{tool.name}")
+                    self._by_name[name] = (session, tool.name)
+                    self.schemas.append({
+                        "name": name,
+                        "description": tool.description or "",
+                        "input_schema": tool.inputSchema or {"type": "object", "properties": {}},
+                    })
+        except BaseException:
+            await self._stack.aclose()
+            raise
+        return self
+
+    async def __aexit__(self, *exc) -> None:
+        await self._stack.aclose()
+
+    def has(self, name: str) -> bool:
+        return name in self._by_name
+
+    def drop(self, name: str) -> bool:
+        """Leave a tool out (one the add-on does itself). Returns whether it was there."""
+        found = [n for n in self._by_name if n == name or n.endswith(f"__{name}")]
+        for n in found:
+            del self._by_name[n]
+        self.schemas = [s for s in self.schemas if s["name"] not in found]
+        return bool(found)
+
+    async def instructions(self) -> str:
+        """Each LLM API's own instructions (what Home Assistant puts in her agent's prompt)."""
+        parts = []
+        for session in self._sessions.values():
+            for prompt in (await session.list_prompts()).prompts:
+                got = await session.get_prompt(prompt.name)
+                parts += [m.content.text for m in got.messages if getattr(m.content, "text", None)]
+        return "\n".join(parts)
+
+    async def call(self, name: str, arguments: dict) -> tuple[str, bool]:
+        session, real_name = self._by_name[name]
+        result = await session.call_tool(real_name, arguments)
+        text = "\n".join(c.text for c in result.content if getattr(c, "text", None))
+        return text, bool(getattr(result, "isError", False))
+
+
+class _NoTools:
+    schemas: list[dict] = []
+
+    async def __aenter__(self) -> "_NoTools":
+        return self
+
+    async def __aexit__(self, *exc) -> None:
+        pass
+
+    def has(self, name: str) -> bool:
+        return False
+
+    def drop(self, name: str) -> bool:
+        return False
+
+    async def instructions(self) -> str:
+        return ""
+
+
+# ---------- the brain ----------
+
+def _supported(capabilities: Any, *path: str) -> bool:
+    node = capabilities
+    for part in path:
+        node = getattr(node, part, None)
+        if node is None:
+            return False
+    return bool(getattr(node, "supported", False))
+
+
+def _caption(look: dict) -> str:
+    what = look.get("what")
+    if what == "just_happened":
+        text = (f"Espen's screen just before he started talking: {look.get('frames')} picture(s), "
+                "oldest first (about 6, 3 and half a second before).")
+    elif what == "pointer":
+        text = "A close-up round Espen's mouse pointer, then his whole screen with the pointer circled in red."
+    else:
+        text = "Espen's screen right now."
+    if look.get("app"):
+        text += f" App: {look['app']}."
+    if look.get("title"):
+        text += f" Window: {look['title']}."
+    return text
+
+
+class ClaudeBrain(HAConversationAgent):
+    """Her agent's conversation logic, with Claude asked directly (see the module docstring)."""
+
+    label = "direct brain"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.acted = False          # this turn used a Home Assistant tool (so no second try elsewhere)
+        self._client = None
+        self._capabilities: dict[str, Any] = {}
+        self._conversation: str | None = None
+        self._settings: AgentSettings | None = None
+        self._system = ""
+        self._args: dict[str, Any] = {}
+        self._history: list[dict] = []
+        self._pictures: list[tuple[int, list[dict]]] = []   # (her turn, the tool result's blocks)
+        self._turns = 0
+
+    # ----- one turn -----
+
+    async def _send(self, text: str, conversation: str | None) -> dict:
+        self.acted = False
+        mark, pictures_mark = len(self._history), len(self._pictures)
+        t0 = time.monotonic()
+        try:
+            settings = (await asyncio.to_thread(read_agent_settings, PERSONA.second_agent)
+                        if conversation is None or conversation != self._conversation else self._settings)
+            async with (HATools(settings.apis) if settings.apis else _NoTools()) as tools:
+                look = tools.drop(LOOK_TOOL_NAME)   # she looks through the add-on instead (sees the pictures)
+                if conversation is None or conversation != self._conversation:
+                    await self._start(settings, tools)
+                    mark, pictures_mark = 0, 0
+                self._turns += 1
+                self._forget_old_pictures()
+                now = memory.now()
+                self._history.append({"role": "user", "content": [
+                    {"type": "text", "text": f"Current time is {now:%H:%M:%S}. Today's date is {now:%Y-%m-%d}."},
+                    {"type": "text", "text": text},
+                ]})
+                speech, used = await self._answer(tools, ([LOOK_TOOL] if look else []) + tools.schemas)
+        except BaseException:
+            # A failed or dropped turn leaves no trace, so the next one starts clean.
+            del self._history[mark:]
+            del self._pictures[pictures_mark:]
+            self._told = self._told_work = ""   # tell her the situation again next time
+            raise
+        logger.info(f"🧠✨ {self._settings.model}: {time.monotonic() - t0:.1f}s, {used['rounds']} call(s), "
+                    f"input {used['input']} (+{used['cache_read']} cached, {used['cache_write']} newly cached), "
+                    f"output {used['output']}")
+        return {"conversation_id": self._conversation, "response": {"speech": {"plain": {"speech": speech}}}}
+
+    async def _start(self, settings: AgentSettings, tools) -> None:
+        """A new conversation: her prompt as her agent would have it, plus her tools' instructions
+        (as Home Assistant puts them together; the clock goes in each turn instead, so this
+        part stays the same and can be cached)."""
+        prompt = await self._render(settings.prompt or HA_DEFAULT_PROMPT)
+        self._system = "\n".join(filter(None, [prompt, await tools.instructions()]))
+        self._args = await self._model_args(settings)
+        self._settings = settings
+        self._conversation = f"direct-{uuid.uuid4().hex[:16]}"
+        self._history, self._pictures, self._turns = [], [], 0
+        logger.info(f"🧠✨ direct brain, new conversation: {settings.model}, her prompt {len(prompt)} characters, "
+                    f"tools from {', '.join(settings.apis) or 'nothing'} ({len(tools.schemas)})")
+
+    async def _answer(self, tools, schemas: list[dict]) -> tuple[str, dict]:
+        """Ask Claude, using tools until she has her answer. Returns (what she says, token use)."""
+        used = {"rounds": 0, "input": 0, "cache_read": 0, "cache_write": 0, "output": 0}
+        request = {**self._args, "system": self._system}
+        if schemas or self._server_tools():
+            request["tools"] = schemas + self._server_tools()
+        for _ in range(MAX_ROUNDS):
+            message = await self._call({**request, "messages": self._history})
+            used["rounds"] += 1
+            usage = message.usage
+            used["input"] += usage.input_tokens or 0
+            used["cache_read"] += getattr(usage, "cache_read_input_tokens", 0) or 0
+            used["cache_write"] += getattr(usage, "cache_creation_input_tokens", 0) or 0
+            used["output"] += usage.output_tokens or 0
+            self._history.append({"role": "assistant", "content": message.content})
+            if message.stop_reason == "tool_use":
+                results = [await self._use_tool(block, tools)
+                           for block in message.content if block.type == "tool_use"]
+                self._history.append({"role": "user", "content": results})
+                continue
+            if message.stop_reason == "pause_turn":   # a long web search: let it carry on
+                continue
+            if message.stop_reason not in ("end_turn", "stop_sequence"):
+                logger.warning(f"🧠✨ her answer stopped early: {message.stop_reason}")
+            return "".join(b.text for b in message.content if b.type == "text").strip(), used
+        raise RuntimeError(f"no answer after {MAX_ROUNDS} calls")
+
+    async def _use_tool(self, block, tools) -> dict:
+        result: dict[str, Any] = {"type": "tool_result", "tool_use_id": block.id}
+        arguments = block.input if isinstance(block.input, dict) else {}
+        try:
+            if block.name == LOOK_TOOL_NAME:
+                result["content"] = await self._look(str(arguments.get("what") or "screen"))
+            elif tools.has(block.name):
+                self.acted = True
+                text, error = await tools.call(block.name, arguments)
+                result["content"] = text or "Done."
+                if error:
+                    result["is_error"] = True
+            else:
+                result["content"], result["is_error"] = f"There's no tool called {block.name}.", True
+        except Exception as e:
+            logger.warning(f"🧠✨ tool {block.name} failed: {e!r}")
+            result["content"], result["is_error"] = f"That didn't work: {e}", True
+        return result
+
+    async def _look(self, what: str) -> list[dict] | str:
+        look, frames = await PC_LINK.look_with_frames(what)
+        if not look.get("ok"):
+            return str(look.get("reason") or "You couldn't look just now.")
+        blocks: list[dict] = [{"type": "text", "text": _caption(look)}]
+        blocks += [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                "data": base64.b64encode(jpeg).decode("ascii")}}
+                   for jpeg in frames]
+        self._pictures.append((self._turns, blocks))
+        return blocks
+
+    def _forget_old_pictures(self) -> None:
+        kept = []
+        for turn, blocks in self._pictures:
+            if self._turns - turn >= PICTURE_TURNS:
+                blocks[:] = [b for b in blocks if b.get("type") != "image"] + [{"type": "text", "text": PICTURE_GONE}]
+            else:
+                kept.append((turn, blocks))
+        self._pictures = kept
+
+    # ----- Claude -----
+
+    def _anthropic(self):
+        if self._client is None:
+            key = os.environ.get(API_KEY_ENV, "")
+            if not key:
+                raise RuntimeError("no API key for the direct brain (lola_brain_api_key)")
+            import anthropic   # here, so the add-on runs on without it if it's missing
+            self._client = anthropic.AsyncAnthropic(api_key=key, base_url=os.environ.get(BASE_URL_ENV) or None,
+                                                    timeout=REQUEST_TIMEOUT_S, max_retries=1)
+        return self._client
+
+    async def _call(self, request: dict):
+        async with self._anthropic().messages.stream(**request) as stream:
+            return await stream.get_final_message()
+
+    async def _model_args(self, settings: AgentSettings) -> dict[str, Any]:
+        """Model, length, thinking, effort and caching, decided the way Home Assistant's agent decides."""
+        options, model = settings.options, settings.model
+        if model not in self._capabilities:
+            try:
+                self._capabilities[model] = getattr(await self._anthropic().models.retrieve(model), "capabilities", None)
+            except Exception as e:
+                logger.warning(f"🧠✨ couldn't look up {model}'s capabilities: {e!r}")
+                return await self._fallback_args(settings)
+        caps = self._capabilities[model]
+        args: dict[str, Any] = {"model": model, "max_tokens": int(options["max_tokens"])}
+        effort = str(options.get("thinking_effort") or "low")
+        if _supported(caps, "thinking", "types", "adaptive"):
+            if effort != "none":
+                args["thinking"] = {"type": "adaptive"}
+                args["output_config"] = {"effort": effort}
+            else:
+                args["thinking"] = {"type": "disabled"}
+        else:
+            budget = int(options.get("thinking_budget") or 0)
+            if _supported(caps, "thinking", "types", "enabled") and budget >= 1024:
+                args["thinking"] = {"type": "enabled", "budget_tokens": budget}
+            if _supported(caps, "effort"):
+                args["output_config"] = {"effort": effort}
+        if options.get("prompt_caching") != "off":
+            args["cache_control"] = {"type": "ephemeral"}   # the whole conversation so far, pictures too
+        return args
+
+    async def _fallback_args(self, settings: AgentSettings) -> dict[str, Any]:
+        """Without the model's capabilities, the plain settings (as Home Assistant does then)."""
+        args: dict[str, Any] = {"model": settings.model, "max_tokens": int(settings.options["max_tokens"])}
+        if settings.options.get("prompt_caching") != "off":
+            args["cache_control"] = {"type": "ephemeral"}
+        return args
+
+    def _server_tools(self) -> list[dict]:
+        """Web search and fetch, if her agent has them on (run by Anthropic, not here)."""
+        options = self._settings.options if self._settings else {}
+        tools: list[dict] = []
+        if options.get("web_search"):
+            search: dict[str, Any] = {"type": "web_search_20250305", "name": "web_search",
+                                      "max_uses": int(options.get("web_search_max_uses") or 5)}
+            if options.get("user_location"):
+                search["user_location"] = {"type": "approximate", **{
+                    k: options.get(k, "") for k in ("city", "region", "country", "timezone")}}
+            tools.append(search)
+        if options.get("web_fetch"):
+            tools.append({"type": "web_fetch_20250910", "name": "web_fetch",
+                          "max_uses": int(options.get("web_fetch_max_uses") or 5)})
+        return tools
+
+    # ----- Home Assistant -----
+
+    async def _render(self, prompt: str) -> str:
+        """Her prompt is a template, as in her agent: Home Assistant renders it."""
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as http:
+            async with http.get(f"{HA_API}/config", headers=_headers()) as r:
+                ha_name = (await r.json()).get("location_name", "") if r.status == 200 else ""
+            body = {"template": prompt, "variables": {"ha_name": ha_name, "user_name": USER_NAME}}
+            async with http.post(f"{HA_API}/template", json=body, headers=_headers()) as r:
+                if r.status != 200:
+                    raise RuntimeError(f"Home Assistant couldn't render her prompt: HTTP {r.status}")
+                return await r.text()
+
+
+# ---------- which brain answers ----------
+
+class DirectMode:
+    """Whether the direct brain is wanted: it has a key, and its switch is on."""
+
+    def __init__(self) -> None:
+        self._was: bool | None = None
+
+    @property
+    def configured(self) -> bool:
+        return bool(os.environ.get(API_KEY_ENV) and PERSONA.second_agent)
+
+    async def wanted(self) -> bool:
+        on = False
+        if self.configured:
+            try:
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3)) as http:
+                    async with http.get(f"{HA_API}/states/{SWITCH}", headers=_headers()) as r:
+                        on = r.status == 200 and (await r.json()).get("state") == "on"
+            except Exception as e:
+                logger.warning(f"🧠✨ couldn't read {SWITCH}: {e!r} (her agent answers)")
+        if on != self._was:
+            logger.info(f"🧠✨ direct brain {'on' if on else 'off'}"
+                        + ("" if self.configured else " (no lola_brain_api_key set)"))
+            self._was = on
+        return on
+
+
+DIRECT = DirectMode()
+
+
+class Brains:
+    """Her two brains, used like the agent: the direct one while its switch is on, her
+    Home Assistant agent otherwise, and for any turn the direct one can't answer."""
+
+    def __init__(self) -> None:
+        self.agent = HAConversationAgent()
+        self.direct = ClaudeBrain()
+        self._last: HAConversationAgent = self.agent
+
+    @property
+    def conversation(self) -> str | None:
+        return self._last.conversation
+
+    async def ask(self, text: str, context: str, situation: str = "", kind: str = "speech", aside: str = "") -> str:
+        if await DIRECT.wanted():
+            try:
+                reply = await self.direct.ask(text, context, situation, kind=kind, aside=aside)
+                self._last = self.direct
+                return reply
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                if self.direct.acted:   # it may already have switched something: don't do it twice
+                    logger.warning(f"🧠✨ direct brain failed after using a tool: {e!r}")
+                    raise
+                logger.warning(f"🧠✨ direct brain failed, her agent answers this turn: {e!r}")
+        self._last = self.agent
+        return await self.agent.ask(text, context, situation, kind=kind, aside=aside)

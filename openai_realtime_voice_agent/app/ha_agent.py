@@ -92,6 +92,8 @@ MODE = AgentMode()
 class HAConversationAgent:
     """Asks the configured Home Assistant conversation agent, keeping one conversation going."""
 
+    label = ""   # who answered, for the log (her agent's id when empty; claude_brain.py sets its own)
+
     def __init__(self) -> None:
         self._conversation_id: str | None = None
         self._last = 0.0
@@ -137,7 +139,7 @@ class HAConversationAgent:
             self._conversation_id = data.get("conversation_id") or self._conversation_id
             self._last = time.monotonic()
             speech = _speech(data)
-            logger.info(f"🧠 {PERSONA.second_agent} answered in {self._last - t0:.1f}s"
+            logger.info(f"🧠 {self.label or PERSONA.second_agent} answered in {self._last - t0:.1f}s"
                         + (" (new conversation)" if new else ""))
             memory.log_turn(self._conversation_id, kind, text, hidden, speech)
             if not is_quiet(speech):   # what she only overheard doesn't count as having talked

@@ -25,7 +25,8 @@ from app.phase_emitter import PhaseEmitter, STALE_AUDIO, TURN_LIVENESS
 from app.persona import CONFIG as PERSONA, SECOND, STATE as PERSONA_STATE, TtsGate
 from app.avatar import HUB as AVATAR, AvatarTags, AvatarTap
 from app.avatar_body import TOUCH_NOTE_S, avatar_instructions, body_tag_action, describe_activity
-from app.ha_agent import MODE as AGENT_MODE, AgentReplies, HAConversationAgent
+from app.claude_brain import Brains
+from app.ha_agent import MODE as AGENT_MODE, AgentReplies
 from app import memory
 from app.active_mode import ACTIVE
 from app.pc_link import PC_LINK
@@ -536,7 +537,9 @@ class WebSocketHandler:
         tts_service = None
         # Optional: a Home Assistant agent answers for the second persona (ha_agent.py).
         agent_replies = AgentReplies() if PERSONA.second_available and AGENT_MODE.configured else None
-        ha_agent = HAConversationAgent() if agent_replies else None
+        # Her agent, or (while its switch is on) her direct brain with the agent as fallback
+        # (claude_brain.py).
+        ha_agent = Brains() if agent_replies else None
         agent_components = [agent_replies] if agent_replies else []
         tag_components = []
         if PERSONA.second_available:

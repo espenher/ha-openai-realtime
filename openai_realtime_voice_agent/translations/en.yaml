@@ -252,6 +252,20 @@ configuration:
       Optional input_boolean (e.g. input_boolean.nabu_uses_agent). When
       set, the agent above is used only while it is on, checked each time
       the device wakes. Empty = always use the agent when one is set.
+  lola_brain_api_key:
+    name: "👥 Persona · Direct brain: Anthropic API key (trial)"
+    description: >-
+      Optional. With a key, the second persona can get her answers from
+      Claude directly instead of through the Home Assistant agent above,
+      using that agent's own prompt, model settings and tools, and seeing
+      the pictures when she looks at the PC screen. Only while the switch
+      below is on; her agent answers otherwise, and whenever the direct
+      brain fails. Empty = the agent always answers, as before.
+  lola_brain_switch:
+    name: "👥 Persona · Direct brain: switch"
+    description: >-
+      input_boolean that turns the direct brain on, checked each turn.
+      Empty = input_boolean.lola_direct_brain.
   main_persona_enabled:
     name: "👥 Persona · Main persona in use"
     description: >-
