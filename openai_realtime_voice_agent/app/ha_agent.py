@@ -205,11 +205,16 @@ class AgentReplies(FrameProcessor):
     as an LLM response (start, text, end), so the [tag] stripper, transcript,
     follow-up check and ElevenLabs voice handle it as usual. While the agent is
     answering, any text reply the realtime model makes anyway is dropped.
+
+    stream() gives a StreamedReply instead, for her direct brain, which speaks while it
+    writes. Only one reply speaks at a time; cancel_speaking() stops the streamed ones.
     """
 
     def __init__(self) -> None:
         super().__init__()
         self._let_realtime_reply = False
+        self._speaking = asyncio.Lock()   # one reply at a time (speak() or a StreamedReply)
+        self.open_streams: set[StreamedReply] = set()
 
     def let_realtime_reply(self) -> None:
         """The next realtime reply is wanted (an announcement or the switch-on greeting)."""
@@ -229,5 +234,55 @@ class AgentReplies(FrameProcessor):
 
     async def speak(self, text: str) -> None:
         if text:
-            for frame in (LLMFullResponseStartFrame(), LLMTextFrame(text), LLMFullResponseEndFrame()):
-                await self.push_frame(frame, FrameDirection.DOWNSTREAM)
+            async with self._speaking:
+                for frame in (LLMFullResponseStartFrame(), LLMTextFrame(text), LLMFullResponseEndFrame()):
+                    await self.push_frame(frame, FrameDirection.DOWNSTREAM)
+
+    def stream(self) -> "StreamedReply":
+        """A reply spoken while it's still being written (her direct brain, claude_brain.py)."""
+        return StreamedReply(self)
+
+    def cancel_speaking(self) -> bool:
+        """Stop the replies that are being spoken while still being written (a stop or a
+        barge-in: no more of their text). Returns whether there were any."""
+        found = False
+        for reply in list(self.open_streams):
+            if reply.task is not None and not reply.task.done():
+                reply.task.cancel()
+                found = True
+        return found
+
+
+class StreamedReply:
+    """One reply spoken piece by piece as it's written: say() each piece (the first one
+    opens the reply), end() when it's done. Waits its turn if another reply is speaking,
+    so two replies never mix. The rest of the pipeline (tags, transcript, follow-up
+    check, ElevenLabs) takes the pieces as it takes the realtime model's streamed text."""
+
+    def __init__(self, replies: AgentReplies) -> None:
+        self._replies = replies
+        self.task = asyncio.current_task()
+        self.started = False
+        self.ended = False
+
+    async def say(self, text: str) -> None:
+        if self.ended or not text:
+            return
+        if not self.started:
+            await self._replies._speaking.acquire()
+            self.started = True
+            self._replies.open_streams.add(self)
+            await self._replies.push_frame(LLMFullResponseStartFrame(), FrameDirection.DOWNSTREAM)
+        await self._replies.push_frame(LLMTextFrame(text), FrameDirection.DOWNSTREAM)
+
+    async def end(self) -> None:
+        """Close the reply (also after a stop: what was said stays said, the rest is dropped)."""
+        if self.ended:
+            return
+        self.ended = True
+        if self.started:
+            try:
+                await self._replies.push_frame(LLMFullResponseEndFrame(), FrameDirection.DOWNSTREAM)
+            finally:
+                self._replies.open_streams.discard(self)
+                self._replies._speaking.release()

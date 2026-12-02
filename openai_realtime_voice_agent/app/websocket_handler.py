@@ -703,7 +703,7 @@ class WebSocketHandler:
         _announcing = {"v": False}
         # The HA agent's answer in progress (ha_agent.py), so a stop or a newer turn can drop
         # it, and what it was asked ("text"), until its answer has been spoken.
-        _agent_task = {"t": None, "text": ""}
+        _agent_task = {"t": None, "text": "", "reply": None}
         # When the device last woke (for dropping wake-word scraps, see _on_user_transcript).
         _last_wake = {"t": 0.0}
         # When the realtime session's last transcript came (see _on_realtime_transcript).
@@ -713,6 +713,8 @@ class WebSocketHandler:
             AVATAR.send({"type": "interrupt"})
             if _agent_task["t"] is not None:
                 _agent_task["t"].cancel()
+            if agent_replies is not None:
+                agent_replies.cancel_speaking()   # a reply still being written: no more of it
             # The device closed its mic; speech reported before the next wake is late audio.
             phase_emitter.note_device_mic_closed()
             _interrupt_kill_until["t"] = time.monotonic() + INTERRUPT_KILL_WINDOW_S
@@ -871,7 +873,8 @@ class WebSocketHandler:
             PC_LINK.note_he_spoke(_last_wake["t"])
             _announcing["v"] = False
             # Woken over a reply (or while one was being worked out): the user's turn now.
-            await phase_emitter.barge_in()
+            if await phase_emitter.barge_in() and agent_replies is not None:
+                agent_replies.cancel_speaking()   # and a reply still being written stops there
             # New turn boundary: drop any pending post-tool kill so it can't
             # leak onto this fresh turn's response.
             _kill_next_response["v"] = False
@@ -1033,19 +1036,28 @@ class WebSocketHandler:
 
         async def _answer_with_agent(text: str) -> None:
             TURN_LIVENESS.tool_started()   # keeps the thinking watchdog from giving up while the agent works
+            # Her direct brain speaks while it writes (claude_brain.py): the first piece opens
+            # the reply. Her agent's reply comes back whole and is spoken below, as before.
+            streamed = agent_replies.stream()
+            _agent_task["reply"] = streamed
             try:
                 reply = await ha_agent.ask(text, avatar_instructions(for_agent=True), _situation(),
-                                           aside=ACTIVE.take_aside())
+                                           aside=ACTIVE.take_aside(), on_text=streamed.say)
             except asyncio.CancelledError:
                 logger.info("🧠 agent answer dropped (stopped or superseded)")
+                await streamed.end()   # what she already said stays said; no more of it
                 raise
             except Exception as e:
                 logger.warning(f"🧠 agent failed: {e!r}")
-                reply = "Sorry, I couldn't get an answer just now."
+                reply = "" if streamed.started else "Sorry, I couldn't get an answer just now."
             finally:
                 TURN_LIVENESS.tool_finished()
-            _agent_task["text"] = ""
+            if _agent_task["text"] == text:
+                _agent_task["text"] = ""
             ACTIVE.note_reply(reply)
+            if streamed.started:
+                await streamed.end()
+                return
             if not reply.strip():   # nothing to speak, so nothing would end the turn
                 await phase_emitter.force_idle("empty reply")
                 return
@@ -1180,7 +1192,8 @@ class WebSocketHandler:
             if AGENT_MODE.active:
                 if scrap or STALE_AUDIO.active or not text.strip():
                     return
-                busy = _agent_task["t"] is not None and not _agent_task["t"].done()
+                busy = (_agent_task["t"] is not None and not _agent_task["t"].done()
+                        and not (_agent_task["reply"] is not None and _agent_task["reply"].started))
                 # A "hmm" or "uh" while the agent is still working on an answer isn't a new
                 # request: it used to replace it, and the answer (to "can you play it?",
                 # whose song had already started) was never spoken (2026-10-19 13:27).
@@ -1248,6 +1261,8 @@ class WebSocketHandler:
             if tts_service is not None:
                 asyncio.create_task(tts_service.ensure_connected())
             if await phase_emitter.barge_in():
+                if agent_replies is not None:
+                    agent_replies.cancel_speaking()   # a reply still being written stops there
                 await phase_emitter._emit("idle")   # active mode listens from here
 
         async def _tell_device(value: str) -> None:
@@ -1257,7 +1272,8 @@ class WebSocketHandler:
         # then gives her all of it). What she'd been asked, or "" if it's too late.
         async def _take_back_active_turn() -> str:
             task = _agent_task["t"]
-            if task is None or task.done() or phase_emitter._current == "replying":
+            speaking = _agent_task["reply"] is not None and _agent_task["reply"].started
+            if task is None or task.done() or speaking or phase_emitter._current == "replying":
                 return ""
             said, _agent_task["text"] = _agent_task["text"], ""
             task.cancel()
@@ -1269,6 +1285,8 @@ class WebSocketHandler:
         async def _interrupted_by_him() -> None:
             AVATAR.send({"type": "interrupt"})
             if await phase_emitter.barge_in():
+                if agent_replies is not None:
+                    agent_replies.cancel_speaking()   # a reply still being written stops there
                 await phase_emitter._emit("idle")   # active mode listens from here
 
         def _log_overheard(text: str) -> None:

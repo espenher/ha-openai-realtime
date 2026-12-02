@@ -25,6 +25,12 @@ turn instead (Brains, below). Switched off, everything works exactly as before.
 Pictures stay in her conversation for PICTURE_TURNS of her turns, then make way for a
 note that she saw something there (each later turn sends the whole conversation again,
 pictures included).
+
+Her replies are streamed: each piece of text goes to her voice as Claude writes it
+(Brains.ask(on_text=...), spoken through ha_agent.StreamedReply), so she starts talking
+at her first sentence, and what she says before using a tool ("let me look") is said
+while the tool works. Once she has started speaking, a failure no longer hands the turn
+to her agent (that would start the answer over).
 """
 
 from __future__ import annotations
@@ -39,8 +45,9 @@ import re
 import time
 import uuid
 from contextlib import AsyncExitStack
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 import aiohttp
 
@@ -98,6 +105,10 @@ LOOK_TOOL = {
     },
 }
 PICTURE_GONE = "(You saw this earlier; the picture itself is no longer in front of you.)"
+
+# Where the pieces of her reply go as she writes it (Brains.ask(on_text=...)), for this turn
+# only: set per task, so her diary request, which runs in a task of its own, is never spoken.
+_ON_TEXT: ContextVar[Callable[[str], Awaitable[None]] | None] = ContextVar("lola_on_text", default=None)
 
 
 # ---------- her agent's settings (Home Assistant's config folder) ----------
@@ -279,6 +290,8 @@ class ClaudeBrain(HAConversationAgent):
     def __init__(self) -> None:
         super().__init__()
         self.acted = False          # this turn used a Home Assistant tool (so no second try elsewhere)
+        self.spoke = False          # this turn's reply has started being spoken (likewise)
+        self._first_words: float | None = None
         self._client = None
         self._capabilities: dict[str, Any] = {}
         self._conversation: str | None = None
@@ -292,7 +305,8 @@ class ClaudeBrain(HAConversationAgent):
     # ----- one turn -----
 
     async def _send(self, text: str, conversation: str | None) -> dict:
-        self.acted = False
+        self.acted = self.spoke = False
+        self._first_words = None
         mark, pictures_mark = len(self._history), len(self._pictures)
         t0 = time.monotonic()
         try:
@@ -317,7 +331,8 @@ class ClaudeBrain(HAConversationAgent):
             del self._pictures[pictures_mark:]
             self._told = self._told_work = ""   # tell her the situation again next time
             raise
-        logger.info(f"🧠✨ {self._settings.model}: {time.monotonic() - t0:.1f}s, {used['rounds']} call(s), "
+        first = f", first words after {self._first_words - t0:.1f}s" if self._first_words else ""
+        logger.info(f"🧠✨ {self._settings.model}: {time.monotonic() - t0:.1f}s{first}, {used['rounds']} call(s), "
                     f"input {used['input']} (+{used['cache_read']} cached, {used['cache_write']} newly cached), "
                     f"output {used['output']}")
         return {"conversation_id": self._conversation, "response": {"speech": {"plain": {"speech": speech}}}}
@@ -336,13 +351,33 @@ class ClaudeBrain(HAConversationAgent):
                     f"tools from {', '.join(settings.apis) or 'nothing'} ({len(tools.schemas)})")
 
     async def _answer(self, tools, schemas: list[dict]) -> tuple[str, dict]:
-        """Ask Claude, using tools until she has her answer. Returns (what she says, token use)."""
+        """Ask Claude, using tools until she has her answer. Returns (what she says, token use).
+
+        With an on_text for this turn (_ON_TEXT), every piece of text goes out as it's
+        written, also what she says before using a tool ("let me look"), and all of it is
+        what she said. Without one, as from her agent: only the last message's text."""
         used = {"rounds": 0, "input": 0, "cache_read": 0, "cache_write": 0, "output": 0}
+        on_text = _ON_TEXT.get()
+        spoken: list[str] = []
+        state = {"new_round": False}
+
+        async def say(piece: str) -> None:
+            if not piece:
+                return
+            if state["new_round"] and spoken and not spoken[-1][-1:].isspace() and not piece[:1].isspace():
+                piece = " " + piece   # between what she said before a tool and after it
+            state["new_round"] = False
+            if self._first_words is None and piece.strip():
+                self._first_words = time.monotonic()
+            spoken.append(piece)
+            self.spoke = True
+            await on_text(piece)
         request = {**self._args, "system": self._system}
         if schemas or self._server_tools():
             request["tools"] = schemas + self._server_tools()
         for _ in range(MAX_ROUNDS):
-            message = await self._call({**request, "messages": self._history})
+            state["new_round"] = True
+            message = await self._call({**request, "messages": self._history}, say if on_text else None)
             used["rounds"] += 1
             usage = message.usage
             used["input"] += usage.input_tokens or 0
@@ -359,6 +394,8 @@ class ClaudeBrain(HAConversationAgent):
                 continue
             if message.stop_reason not in ("end_turn", "stop_sequence"):
                 logger.warning(f"🧠✨ her answer stopped early: {message.stop_reason}")
+            if on_text is not None:
+                return "".join(spoken).strip(), used
             return "".join(b.text for b in message.content if b.type == "text").strip(), used
         raise RuntimeError(f"no answer after {MAX_ROUNDS} calls")
 
@@ -413,9 +450,16 @@ class ClaudeBrain(HAConversationAgent):
                                                     timeout=REQUEST_TIMEOUT_S, max_retries=1)
         return self._client
 
-    async def _call(self, request: dict):
+    async def _call(self, request: dict, on_text: Callable[[str], Awaitable[None]] | None = None):
         async with self._anthropic().messages.stream(**request) as stream:
+            if on_text is not None:
+                async for piece in stream.text_stream:
+                    await on_text(piece)
             return await stream.get_final_message()
+
+    async def _end_after_quiet(self, conversation: str | None) -> None:
+        _ON_TEXT.set(None)   # her diary entry is never said out loud
+        await super()._end_after_quiet(conversation)
 
     async def _model_args(self, settings: AgentSettings) -> dict[str, Any]:
         """Model, length, thinking, effort and caching, decided the way Home Assistant's agent decides."""
@@ -526,8 +570,14 @@ class Brains:
     def conversation(self) -> str | None:
         return self._last.conversation
 
-    async def ask(self, text: str, context: str, situation: str = "", kind: str = "speech", aside: str = "") -> str:
+    async def ask(self, text: str, context: str, situation: str = "", kind: str = "speech", aside: str = "",
+                  on_text: Callable[[str], Awaitable[None]] | None = None) -> str:
+        """on_text: gets each piece of her reply as it's written, to be spoken at once (only
+        the direct brain streams; her agent's reply comes back whole, for the caller to speak).
+        Returns all she said."""
         if await DIRECT.wanted():
+            self.direct.acted = self.direct.spoke = False
+            token = _ON_TEXT.set(on_text)
             try:
                 reply = await self.direct.ask(text, context, situation, kind=kind, aside=aside)
                 self._last = self.direct
@@ -535,9 +585,13 @@ class Brains:
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                if self.direct.acted:   # it may already have switched something: don't do it twice
-                    logger.warning(f"🧠✨ direct brain failed after using a tool: {e!r}")
+                # She may already have switched something, or said part of her answer:
+                # asking her agent now would do it twice.
+                if self.direct.acted or self.direct.spoke:
+                    logger.warning(f"🧠✨ direct brain failed after {'using a tool' if self.direct.acted else 'starting to speak'}: {e!r}")
                     raise
                 logger.warning(f"🧠✨ direct brain failed, her agent answers this turn: {e!r}")
+            finally:
+                _ON_TEXT.reset(token)
         self._last = self.agent
         return await self.agent.ask(text, context, situation, kind=kind, aside=aside)
