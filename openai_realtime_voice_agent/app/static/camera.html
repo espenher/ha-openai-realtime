@@ -1,0 +1,432 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Lola camera</title>
+<!--
+  Lola's camera page: the add-on's panel in Home Assistant (ingress, see app/cameras.py).
+  Every address here is relative, because ingress serves the page under
+  /api/hassio_ingress/<token>/.
+  - Your phone: live view she can look through (the phone only sends a picture when she
+    looks), and photos to show her.
+  - Room webcam: her switch for it, and a preview only you see.
+  - What she saw last.
+-->
+<style>
+  :root {
+    --bg: #f3f3f6; --card: #ffffff; --text: #1d1d21; --muted: #6a6a74; --line: #e2e2e8;
+    --accent: #b0306a; --accent-text: #ffffff; --soft: #f7e9f0;
+    --ok: #2e7d32; --warn: #a15c00; --bad: #c62828;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #111215; --card: #1c1d21; --text: #ececf1; --muted: #9b9ba6; --line: #2d2e33;
+      --accent: #e0609a; --accent-text: #1a0b12; --soft: #2a1a22;
+      --ok: #6cc070; --warn: #f0b04f; --bad: #ef6461;
+    }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 640px; margin: 0 auto; padding: 16px 16px calc(24px + env(safe-area-inset-bottom)); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 16px; margin-bottom: 16px; }
+  .card > header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+  h2 { font-size: 18px; margin: 0; }
+  h3 { font-size: 15px; margin: 20px 0 8px; }
+  .pill { font-size: 13px; padding: 3px 10px; border-radius: 999px; background: var(--line); color: var(--muted); white-space: nowrap; }
+  .pill.on { background: color-mix(in srgb, var(--ok) 18%, transparent); color: var(--ok); }
+  .pill.look { background: var(--accent); color: var(--accent-text); }
+  .view { position: relative; aspect-ratio: 4 / 3; border-radius: 12px; overflow: hidden; background: #000; }
+  .view video { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .placeholder { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    text-align: center; padding: 24px; color: #c9c9d1; background: #18181b; font-size: 15px; }
+  .flash { position: absolute; inset: 0; background: #fff; opacity: 0; pointer-events: none; transition: opacity .5s; }
+  .flash.go { opacity: .65; transition: none; }
+  .row { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+  .row > * { flex: 1 1 140px; }
+  button, .button { appearance: none; font: inherit; font-weight: 600; border-radius: 12px; padding: 12px 14px; min-height: 48px;
+    border: 1px solid var(--line); background: var(--card); color: var(--text); cursor: pointer; text-align: center;
+    display: inline-flex; align-items: center; justify-content: center; position: relative; }
+  button.primary, .button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+  button:disabled { opacity: .45; cursor: default; }
+  .file { position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; }
+  input[type=text] { width: 100%; font: inherit; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--line);
+    background: var(--bg); color: var(--text); }
+  .hint { color: var(--muted); font-size: 14px; margin: 10px 0 0; }
+  .status { font-size: 14px; margin: 10px 0 0; min-height: 1.4em; }
+  .status.ok { color: var(--ok); } .status.bad { color: var(--bad); } .status.wait { color: var(--muted); }
+  .toggle { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 4px 0; font-weight: 600; }
+  .switch { position: relative; width: 52px; height: 32px; flex: none; }
+  .switch input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; }
+  .switch span { position: absolute; inset: 0; border-radius: 999px; background: var(--line); transition: background .2s; pointer-events: none; }
+  .switch span::after { content: ""; position: absolute; top: 3px; left: 3px; width: 26px; height: 26px; border-radius: 50%;
+    background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.3); transition: transform .2s; }
+  .switch input:checked + span { background: var(--accent); }
+  .switch input:checked + span::after { transform: translateX(20px); }
+  .switch input:disabled + span { opacity: .45; }
+  .shot { width: 100%; border-radius: 12px; margin-top: 12px; display: block; background: #000; }
+  .note { background: var(--soft); border-radius: 12px; padding: 10px 12px; font-size: 14px; margin-top: 12px; }
+  .offline { position: sticky; top: 0; z-index: 2; background: var(--bad); color: #fff; text-align: center; font-size: 14px;
+    padding: 6px; border-radius: 0 0 10px 10px; margin: -16px -16px 12px; }
+</style>
+</head>
+<body>
+<main>
+  <div class="offline" id="offline" hidden>Not connected to Lola's add-on. Trying again…</div>
+
+  <section class="card">
+    <header><h2>Your phone</h2><span class="pill" id="phoneState">Off</span></header>
+    <div class="view">
+      <video id="video" playsinline muted autoplay></video>
+      <div class="placeholder" id="placeholder">Live view is off.<br>Turn it on and she can look through your phone when she wants to.</div>
+      <div class="flash" id="flash"></div>
+    </div>
+    <div class="row">
+      <button class="primary" id="liveBtn">Let her see</button>
+      <button id="flipBtn" disabled>Flip camera</button>
+    </div>
+    <p class="hint" id="liveHint">Nothing is sent until she looks. Then it sends one picture, and this view flashes.</p>
+
+    <h3>Show her something</h3>
+    <input type="text" id="note" maxlength="500" placeholder="Say something with it (optional)" enterkeyhint="done" autocomplete="off">
+    <div class="row">
+      <label class="button primary">Take a photo<input class="file" id="takePhoto" type="file" accept="image/*" capture="environment"></label>
+      <label class="button">Choose a photo<input class="file" id="pickPhoto" type="file" accept="image/*"></label>
+    </div>
+    <p class="status" id="photoStatus" role="status"></p>
+  </section>
+
+  <section class="card">
+    <header><h2>Room webcam</h2><span class="pill" id="webcamState">…</span></header>
+    <div class="toggle">
+      <span>She may look through it</span>
+      <label class="switch"><input type="checkbox" id="webcamSwitch" disabled aria-label="She may look through the webcam"><span></span></label>
+    </div>
+    <p class="hint" id="webcamHint"></p>
+    <div class="row"><button id="previewBtn">Preview (only you see it)</button></div>
+    <p class="status" id="previewStatus" role="status"></p>
+    <img class="shot" id="preview" alt="Webcam preview" hidden>
+  </section>
+
+  <section class="card">
+    <header><h2>What she saw last</h2><span class="pill" id="seenWhen" hidden></span></header>
+    <p class="hint" id="seenHint">Nothing yet.</p>
+    <img class="shot" id="seenImg" alt="What she saw last" hidden>
+  </section>
+</main>
+
+<script>
+"use strict";
+const LONGEST = 1568;              // pictures are made this small at most (as the add-on would)
+const QUALITY = 0.85;
+const base = location.href.replace(/[?#].*$/, "").replace(/\/?$/, "/");   // (ingress: .../<token>/)
+const $ = id => document.getElementById(id);
+const video = $("video");
+
+let ws = null;
+let stream = null;          // the camera, while live view is on
+let wantLive = false;       // he turned live view on (kept while the app is in the background)
+let facing = "environment"; // back camera first
+let wakeLock = null;
+let status = null;          // the last status from the add-on
+let mineLive = false;       // the add-on knows this page's live view is on
+
+// ---------- the add-on ----------
+
+function connect() {
+  const address = new URL("ws", base);
+  address.protocol = address.protocol === "https:" ? "wss:" : "ws:";
+  ws = new WebSocket(address);
+  ws.onopen = () => {
+    $("offline").hidden = true;
+    if (stream) send({ type: "live", on: true });
+  };
+  ws.onmessage = event => {
+    let message;
+    try { message = JSON.parse(event.data); } catch { return; }
+    if (message.type === "status") showStatus(message);
+    else if (message.type === "snap") snap(message.id);
+    else if (message.type === "looked") looked(message);
+  };
+  ws.onclose = () => {
+    $("offline").hidden = false;
+    mineLive = false;
+    setTimeout(connect, 2000);
+  };
+}
+
+function send(message) {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
+  if (message.type === "live") mineLive = message.on && ws && ws.readyState === WebSocket.OPEN;
+  showPhone();
+}
+
+async function refresh() {
+  if (document.hidden) return;
+  try {
+    const response = await fetch(new URL("status", base), { cache: "no-store" });
+    if (response.ok) showStatus(await response.json());
+  } catch { /* the socket says when it's gone */ }
+}
+
+// ---------- live view ----------
+
+const canLive = window.isSecureContext && !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+
+async function startLive() {
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: facing }, width: { ideal: 1920 }, height: { ideal: 1440 } }, audio: false });
+  } catch (e) {
+    stream = null;
+    wantLive = false;
+    $("liveHint").textContent = cameraProblem(e);
+    showPhone();
+    return;
+  }
+  video.srcObject = stream;
+  video.play().catch(() => {});
+  $("placeholder").hidden = true;
+  $("liveHint").textContent = "Nothing is sent until she looks. Then it sends one picture, and this view flashes.";
+  send({ type: "live", on: true });
+  keepAwake();
+}
+
+function stopLive(tell = true) {
+  if (stream) stream.getTracks().forEach(track => track.stop());
+  stream = null;
+  video.srcObject = null;
+  $("placeholder").hidden = false;
+  if (tell) send({ type: "live", on: false });
+  if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+  showPhone();
+}
+
+function cameraProblem(e) {
+  const detail = ` (${e && e.name ? e.name : "error"}${e && e.message ? ": " + e.message : ""})`;
+  if (e && e.name === "NotAllowedError")
+    return "The camera was blocked. On iPhone: Settings → Home Assistant → Camera, then try again. If it stays " +
+           "blocked, the Home Assistant app doesn't let this page use the camera: photos still work." + detail;
+  if (e && (e.name === "NotFoundError" || e.name === "OverconstrainedError")) return "No camera found." + detail;
+  if (e && e.name === "NotReadableError") return "Another app is using the camera." + detail;
+  return "The camera didn't start." + detail;
+}
+
+async function keepAwake() {
+  try { if (navigator.wakeLock) wakeLock = await navigator.wakeLock.request("screen"); } catch { /* fine */ }
+}
+
+async function snap(id) {
+  try {
+    if (!stream || video.readyState < 2 || !video.videoWidth) throw new Error("the camera isn't running");
+    const blob = await toJpeg(video, video.videoWidth, video.videoHeight);
+    send({ type: "frame", id, jpeg: await asBase64(blob) });
+    flash();
+  } catch (e) {
+    send({ type: "frame", id, error: String(e && e.message || e) });
+  }
+}
+
+function flash() {
+  const f = $("flash");
+  f.classList.add("go");
+  requestAnimationFrame(() => requestAnimationFrame(() => f.classList.remove("go")));
+}
+
+// ---------- photos ----------
+
+async function sendPhoto(file) {
+  const out = $("photoStatus");
+  out.className = "status wait";
+  out.textContent = "Getting it ready…";
+  let blob = file;
+  try { blob = await shrink(file); } catch { /* send it as it is: the add-on copes */ }
+  const form = new FormData();
+  form.append("photo", blob, "photo.jpg");
+  form.append("note", $("note").value.trim());
+  out.textContent = "Showing her…";
+  try {
+    const response = await fetch(new URL("photo", base), { method: "POST", body: form });
+    const data = await response.json().catch(() => ({ ok: false, message: `The add-on said HTTP ${response.status}.` }));
+    out.className = "status " + (data.ok ? "ok" : "bad");
+    out.textContent = data.message || (data.ok ? "Sent." : "That didn't work.");
+    if (data.ok) $("note").value = "";
+  } catch (e) {
+    out.className = "status bad";
+    out.textContent = "Couldn't reach Lola's add-on.";
+  }
+}
+
+async function shrink(file) {
+  let picture;
+  try {
+    picture = await createImageBitmap(file, { imageOrientation: "from-image" });
+  } catch {
+    picture = await new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = reject;
+      img.src = URL.createObjectURL(file);
+    });
+  }
+  return toJpeg(picture, picture.width, picture.height);
+}
+
+function toJpeg(source, width, height) {
+  const scale = Math.min(1, LONGEST / Math.max(width, height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.round(width * scale);
+  canvas.height = Math.round(height * scale);
+  canvas.getContext("2d").drawImage(source, 0, 0, canvas.width, canvas.height);
+  return new Promise((resolve, reject) =>
+    canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error("no picture")), "image/jpeg", QUALITY));
+}
+
+function asBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",")[1]);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+}
+
+// ---------- the webcam ----------
+
+async function setWebcam(on) {
+  const toggle = $("webcamSwitch");
+  toggle.disabled = true;
+  try {
+    const response = await fetch(new URL("webcam", base), {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ on }) });
+    const data = await response.json();
+    if (data.type === "status") showStatus(data);
+    if (!response.ok) $("previewStatus").textContent = "Home Assistant didn't switch it.";
+  } catch {
+    $("previewStatus").textContent = "Couldn't reach Lola's add-on.";
+    if (status) showStatus(status);
+  }
+}
+
+async function preview() {
+  const out = $("previewStatus"), img = $("preview");
+  out.className = "status wait";
+  out.textContent = "Waking the webcam…";
+  try {
+    const response = await fetch(new URL("preview", base), { method: "POST" });
+    if ((response.headers.get("Content-Type") || "").startsWith("image/")) {
+      if (img.src.startsWith("blob:")) URL.revokeObjectURL(img.src);
+      img.src = URL.createObjectURL(await response.blob());
+      img.hidden = false;
+      out.className = "status";
+      out.textContent = "Only you see this. She doesn't get it.";
+    } else {
+      const data = await response.json().catch(() => ({}));
+      out.className = "status bad";
+      out.textContent = data.message || `No picture (HTTP ${response.status}).`;
+    }
+  } catch {
+    out.className = "status bad";
+    out.textContent = "Couldn't reach Lola's add-on.";
+  }
+}
+
+// ---------- showing what's going on ----------
+
+function showStatus(message) {
+  status = message;
+  showPhone();
+  const cam = message.webcam || {};
+  const toggle = $("webcamSwitch"), pill = $("webcamState");
+  toggle.checked = cam.allowed === "on";
+  toggle.disabled = !(cam.allowed === "on" || cam.allowed === "off");
+  pill.textContent = cam.allowed === "on" ? "She may look" : cam.allowed === "off" ? "Off" : "Not set up";
+  pill.className = "pill" + (cam.allowed === "on" ? " on" : "");
+  const source = cam.source === "ha" ? `Camera: ${cam.entity}.`
+    : cam.pc ? "USB webcam on your PC (Lola PC is running)." : "USB webcam on your PC. Lola PC isn't running, so there's no picture.";
+  $("webcamHint").textContent = cam.allowed === "missing"
+    ? `${source} Her switch for it (${cam.switch}) doesn't exist in Home Assistant yet.`
+    : cam.allowed === "unknown" ? `${source} Couldn't read her switch (${cam.switch}).` : source;
+  showSeen(message.seen || {});
+}
+
+function showPhone() {
+  const pill = $("phoneState"), button = $("liveBtn");
+  $("flipBtn").disabled = !stream;
+  if (!canLive) {
+    button.disabled = true;
+    pill.textContent = "Photos only";
+    pill.className = "pill";
+    $("liveHint").textContent = window.isSecureContext
+      ? "This app doesn't give the page a camera. Photos still work."
+      : "Live view needs Home Assistant's https address (your Nabu Casa link). Photos work on any address.";
+    return;
+  }
+  button.textContent = stream ? "Stop" : "Let her see";
+  button.classList.toggle("primary", !stream);
+  if (stream && mineLive) { pill.textContent = "Live: she can look"; pill.className = "pill on"; }
+  else if (stream) { pill.textContent = "Connecting…"; pill.className = "pill"; }
+  else if (status && status.phone && status.phone.live) { pill.textContent = "Live on another device"; pill.className = "pill"; }
+  else { pill.textContent = "Off"; pill.className = "pill"; }
+}
+
+function showSeen(seen) {
+  const newest = Object.entries(seen).sort((a, b) => b[1] - a[1])[0];
+  if (!newest) return;
+  const [camera, at] = newest;
+  const img = $("seenImg");
+  const src = new URL(`seen/${camera}.jpg?at=${at}`, base).toString();
+  if (img.dataset.src !== src) { img.dataset.src = src; img.src = src; img.hidden = false; }
+  const when = new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  $("seenHint").textContent = `${camera === "webcam" ? "Through the room webcam" : "Through your phone"}, at ${when}.`;
+  const pill = $("seenWhen");
+  pill.hidden = false;
+  pill.textContent = camera === "webcam" ? "Webcam" : "Phone";
+}
+
+function looked(message) {
+  if (message.camera === "phone") {
+    const pill = $("phoneState");
+    pill.textContent = "She's looking";
+    pill.className = "pill look";
+    setTimeout(showPhone, 2500);
+  }
+  showSeen({ ...(status && status.seen || {}), [message.camera]: message.at });
+  if (status) status.seen = { ...(status.seen || {}), [message.camera]: message.at };
+}
+
+// ---------- buttons ----------
+
+$("liveBtn").onclick = () => {
+  if (stream) { wantLive = false; stopLive(); }
+  else { wantLive = true; startLive(); }
+};
+$("flipBtn").onclick = () => {
+  facing = facing === "environment" ? "user" : "environment";
+  if (stream) { stopLive(false); startLive(); }
+};
+for (const id of ["takePhoto", "pickPhoto"]) {
+  $(id).onchange = event => {
+    const file = event.target.files && event.target.files[0];
+    event.target.value = "";
+    if (file) sendPhoto(file);
+  };
+}
+$("webcamSwitch").onchange = event => setWebcam(event.target.checked);
+$("previewBtn").onclick = preview;
+
+// The phone stops the camera in the background anyway: say so, and start again on return.
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) { if (stream) stopLive(); }
+  else { if (wantLive && !stream) startLive(); refresh(); }
+});
+window.addEventListener("pagehide", () => { if (stream) stopLive(); });
+
+showPhone();
+connect();
+setInterval(refresh, 20000);
+</script>
+</body>
+</html>

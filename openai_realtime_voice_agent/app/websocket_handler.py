@@ -25,7 +25,8 @@ from app.phase_emitter import PhaseEmitter, STALE_AUDIO, TURN_LIVENESS
 from app.persona import CONFIG as PERSONA, SECOND, STATE as PERSONA_STATE, TtsGate
 from app.avatar import HUB as AVATAR, AvatarTags, AvatarTap
 from app.avatar_body import TOUCH_NOTE_S, avatar_instructions, body_tag_action, describe_activity
-from app.claude_brain import Brains
+from app.cameras import CAMERAS
+from app.claude_brain import DIRECT, Brains
 from app.ha_agent import MODE as AGENT_MODE, AgentReplies
 from app import memory
 from app.active_mode import ACTIVE
@@ -897,7 +898,7 @@ class WebSocketHandler:
 
         phase_emitter.set_stale_speech_handler(_on_stale_speech)
 
-        async def _say_unprompted(prompt: str, wait_s: int, agent_text: str) -> str:
+        async def _say_unprompted(prompt: str, wait_s: int, agent_text: str, images: list[bytes] | None = None) -> str:
             """Have the assistant speak up out loud without being asked. Waits up to
             `wait_s` seconds for a conversation in progress to finish, else gives up
             ("busy").
@@ -906,6 +907,8 @@ class WebSocketHandler:
             the realtime model gets `prompt` (a system message); a Home Assistant
             agent answering for the second persona (ha_agent.py), which holds her
             own character, gets `agent_text` as a turn marked as not said by the user.
+            images: pictures shown to her with agent_text; only her direct brain sees
+            them, so with images it's her agent's way or nothing ("not her").
             """
             if not self._websockets:
                 return "no device connected"
@@ -919,10 +922,12 @@ class WebSocketHandler:
                 return "busy"
             if ha_agent is not None:
                 await _sync_agent_mode()   # its switch may have changed since the last wake
+            if images and not AGENT_MODE.active:
+                return "not her"
             if AGENT_MODE.active:
                 try:
                     reply = await ha_agent.ask(agent_text, avatar_instructions(for_agent=True), _situation(),
-                                               kind="unprompted")
+                                               kind="unprompted", images=images)
                 except Exception as e:
                     logger.warning(f"🧠 the agent couldn't speak up: {e!r}")
                     return "agent failed"
@@ -980,6 +985,18 @@ class WebSocketHandler:
             return result
 
         self.announce = _announce
+
+        async def _show_photo(jpeg: bytes, note: str) -> str:
+            """Espen sent her a photo from the camera page (cameras.py): she reacts to it now."""
+            if ha_agent is None or not await DIRECT.wanted():
+                return "direct brain off"
+            typed = f', and typed: "{note}"' if note else ""
+            return await _say_unprompted(
+                "", wait_s=20, images=[jpeg],
+                agent_text=(f"(Not said by the user: Espen just showed you a photo from his phone camera{typed}. "
+                            "The photo is in front of you; react to it.)"))
+
+        CAMERAS.on_photo = _show_photo
         MIC_TEST.connect(self._send_phase,
                          lambda: bool(self._websockets) and phase_emitter._current in (None, "idle") and not ACTIVE.on)
 

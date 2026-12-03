@@ -106,14 +106,8 @@ class PCLink:
             return {"ok": False, "what": what, "reason": "His PC app (LolaPC) isn't running, so you can't see his screen."}, []
         now = time.monotonic()
         ago = now - self._spoke_at if now - self._spoke_at < SPOKE_S else 0.0
-        job_id = next(self._ids)
-        future = asyncio.get_running_loop().create_future()
-        self._replies[job_id] = future
-        self._jobs.put_nowait({"id": job_id, "what": what, "ago": round(ago, 2), "_until": now + REPLY_S})
-        try:
-            reply = await asyncio.wait_for(future, REPLY_S)
-        except asyncio.TimeoutError:
-            self._replies.pop(job_id, None)
+        reply = await self.ask({"what": what, "ago": round(ago, 2)})
+        if reply is None:
             return {"ok": False, "what": what, "reason": "His PC didn't answer in time."}, []
         if reply.get("error"):
             logger.info(f"🖥️ she couldn't look at his screen: {reply['error']}")
@@ -124,18 +118,25 @@ class PCLink:
             frames = []
         if not frames:
             return {"ok": False, "what": what, "reason": "No pictures came from his PC."}, []
-        await asyncio.to_thread(self._save, frames)
+        await asyncio.to_thread(save_look_files, frames)
         self.looked_at = time.monotonic()
         logger.info(f"🖥️ she looks at his screen: {what} ({len(frames)} frame(s)"
                     + (f", from {ago:.1f}s back" if what == "just_happened" else "") + ")")
         return {"ok": True, "what": what, "frames": len(frames),
                 "app": str(reply.get("app") or ""), "title": str(reply.get("title") or "")}, frames
 
-    def _save(self, frames: list[bytes]) -> None:
-        for path, jpeg in zip(self.files, frames):
-            part = path.with_suffix(".part")
-            part.write_bytes(jpeg)
-            os.replace(part, path)   # (whole, so nobody reads half a picture)
+    async def ask(self, job: dict, timeout: float = REPLY_S) -> dict | None:
+        """Give the PC a job ("what", and whatever else that needs) and wait for its reply.
+        None if it didn't answer in time. (Her cameras use this for a webcam on his PC.)"""
+        job_id = next(self._ids)
+        future = asyncio.get_running_loop().create_future()
+        self._replies[job_id] = future
+        self._jobs.put_nowait({**job, "id": job_id, "_until": time.monotonic() + timeout})
+        try:
+            return await asyncio.wait_for(future, timeout)
+        except asyncio.TimeoutError:
+            self._replies.pop(job_id, None)
+            return None
 
     async def on_look_event(self, data: dict, token: str) -> None:
         """script.look_at_screen fired `lola_look`: look, and tell it how that went."""
@@ -157,6 +158,14 @@ class PCLink:
                         logger.warning(f"🖥️ couldn't fire {READY_EVENT}: HTTP {response.status}")
         except Exception as e:
             logger.warning(f"🖥️ couldn't fire {READY_EVENT}: {e!r}")
+
+
+def save_look_files(frames: list[bytes]) -> None:
+    """Save what she looks at as the look files her room's screen shows (avatar.py)."""
+    for path, jpeg in zip(LOOK_FILES, frames):
+        part = path.with_suffix(".part")
+        part.write_bytes(jpeg)
+        os.replace(part, path)   # (whole, so nobody reads half a picture)
 
 
 PC_LINK = PCLink()

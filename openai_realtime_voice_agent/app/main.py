@@ -20,6 +20,7 @@ from app.phase_emitter import TURN_LIVENESS, STALE_AUDIO
 from app.persona import CONFIG as PERSONA, SECOND as PERSONA_SECOND, STATE as PERSONA_STATE
 from app.active_mode import ACTIVE
 from app.pc_link import PC_LINK
+from app.cameras import CAMERAS
 from app.work_status import WORK
 from app.transcribe import PROMPT as TRANSCRIPTION_PROMPT
 from app.avatar import HUB as AVATAR
@@ -921,6 +922,12 @@ class Application:
                 await AVATAR.start(avatar_port)
             except Exception as e:
                 logger.warning(f"🧍 Avatar page could not start on port {avatar_port}: {e!r}")
+
+        # Her camera page: the add-on's panel in Home Assistant (ingress), see cameras.py.
+        try:
+            await CAMERAS.start()
+        except Exception as e:
+            logger.warning(f"📷 the camera page could not start: {e!r}")
 
         try:
             # Start the pipeline runner - this will start the WebSocket server

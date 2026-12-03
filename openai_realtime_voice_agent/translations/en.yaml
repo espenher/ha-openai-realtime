@@ -266,6 +266,17 @@ configuration:
     description: >-
       input_boolean that turns the direct brain on, checked each turn.
       Empty = input_boolean.lola_direct_brain.
+  lola_webcam_entity:
+    name: "👥 Persona · Camera: room webcam entity"
+    description: >-
+      Optional camera entity (e.g. camera.living_room) she looks through
+      when she looks through "the webcam", fetched from Home Assistant.
+      Empty = a USB webcam on the PC, through the Lola PC app.
+  lola_webcam_switch:
+    name: "👥 Persona · Camera: webcam switch"
+    description: >-
+      input_boolean that lets her look through the webcam while it is on
+      (also on the "Lola camera" page). Empty = input_boolean.lola_webcam.
   main_persona_enabled:
     name: "👥 Persona · Main persona in use"
     description: >-

@@ -1,5 +1,5 @@
 name: OpenAI Realtime 2 Voice Agent (question follow-up)
-version: "0.6.0-q141"
+version: "0.6.0-q142"
 slug: openai_realtime_voice_agent
 description: Talk to your home with OpenAI gpt-realtime-2 — a voice agent for the Home Assistant Voice PE, with live device control and web search.
 url: https://github.com/espenher/ha-openai-realtime
@@ -10,6 +10,13 @@ init: false
 startup: application
 boot: auto
 host_network: true
+# Her camera page ("Lola camera" in the sidebar, app/cameras.py), reached only through
+# Home Assistant. On the host network the Supervisor picks a free port (0); the add-on
+# asks it which.
+ingress: true
+ingress_port: 0
+panel_icon: mdi:camera-iris
+panel_title: Lola camera
 # The avatar page keeps its models, animations, textures and room layout in
 # Home Assistant's media folder (media/avatar), so they can be managed over Samba.
 map:
@@ -182,6 +189,8 @@ schema:
   second_persona_agent_switch: str?
   lola_brain_api_key: password?
   lola_brain_switch: str?
+  lola_webcam_entity: str?
+  lola_webcam_switch: str?
   second_persona_model: str?
   second_persona_switch: str?
   elevenlabs_api_key: password?

@@ -1,0 +1,418 @@
+"""Lola's cameras: Espen's phone, and the room webcam.
+
+The camera page (static/camera.html) is the add-on's panel in Home Assistant ("Lola camera"
+in the sidebar, in the HA app too). It's served on the ingress port only, so only someone
+logged in to Home Assistant reaches it, and only through Home Assistant.
+
+Phone
+- Live view: while the page is open with live view on, the phone keeps its camera running and
+  she can look through it. Nothing is sent until she looks; then the page sends one picture.
+  (Browsers only give a page the camera on a secure address, so live view needs Home
+  Assistant's https address, e.g. the Nabu Casa one. Photos work on any address.)
+- Photos: he can send her a photo, with a note if he likes. She reacts to it at once
+  (on_photo, set by websocket_handler); while it's new it's also what she sees when she
+  looks through the phone.
+
+Webcam (the room webcam)
+- From a camera entity in Home Assistant (option lola_webcam_entity: any camera
+  integration), else from a USB webcam on his PC (LolaPC wakes it for one picture).
+- She can only look while its switch (option lola_webcam_switch, default
+  input_boolean.lola_webcam) is on. He can turn it on and off on the page, and preview it
+  there without her seeing.
+
+Every look is saved as the look files her room's screen shows (/media/look_N.jpg), and the
+page shows him what she saw (the last picture per camera, kept in memory only).
+
+Her direct brain looks with look_with_frames() (claude_brain.py's look_through_camera).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import itertools
+import json
+import logging
+import os
+import pathlib
+import time
+from typing import Awaitable, Callable
+
+import aiohttp
+from aiohttp import WSMsgType, web
+
+from app import ha_agent
+from app.pc_link import PC_LINK, save_look_files
+
+try:
+    from PIL import Image, ImageOps
+except ImportError:   # (only used to make big pictures smaller)
+    Image = ImageOps = None
+
+logger = logging.getLogger(__name__)
+
+CAMERA_NAMES = ("phone", "webcam")
+PAGE = pathlib.Path(__file__).parent / "static" / "camera.html"
+INGRESS_FROM = {"172.30.32.2"}   # the Supervisor's ingress proxy: nobody else gets these pages
+WEBCAM_ENTITY = os.environ.get("LOLA_WEBCAM_ENTITY", "").strip()
+WEBCAM_SWITCH = os.environ.get("LOLA_WEBCAM_SWITCH", "").strip() or "input_boolean.lola_webcam"
+SNAP_S = 6.0          # how long a look waits for the phone
+WEBCAM_S = 10.0       # ... for the webcam (a USB webcam takes a moment to wake up)
+PHOTO_NEW_S = 120     # a photo she hasn't seen yet, this new, comes before live view
+PHOTO_KEEP_S = 600    # after this a photo is forgotten
+LONGEST_SIDE = 1568   # bigger pictures are made smaller (Claude would anyway)
+NOTE_CHARS = 500
+
+# What she's told when she can't look (also shown on the page).
+PHONE_CLOSED = ("Espen's phone camera isn't open. He can open \"Lola camera\" in the Home Assistant "
+                "app and turn on live view, or send you a photo from there.")
+
+
+class Cameras:
+    def __init__(self) -> None:
+        self._pages: set[web.WebSocketResponse] = set()
+        self._live: list[web.WebSocketResponse] = []      # pages with live view on, newest last
+        self._replies: dict[int, asyncio.Future] = {}
+        self._ids = itertools.count(1)
+        self._photo: tuple[float, bytes] | None = None    # (time.time(), jpeg)
+        self._photo_seen = False
+        self._seen: dict[str, tuple[float, bytes]] = {}   # camera → (time.time(), what she saw)
+        self._allow = INGRESS_FROM | set(filter(None, os.environ.get("CAMERA_ALLOW", "").split(",")))
+        # Espen sent a photo: (jpeg, his note) → how showing it to her went ("ok..." if she saw it).
+        self.on_photo: Callable[[bytes, str], Awaitable[str]] | None = None
+
+    # ---------- the page's server ----------
+
+    async def start(self) -> None:
+        port = await self._port()
+        if not port:
+            logger.info("📷 no ingress port, so there's no camera page")
+            return
+        app = web.Application(middlewares=[self._only_ingress], client_max_size=16 * 1024 * 1024)
+        app.router.add_get("/", self._page)
+        app.router.add_get("/ws", self._ws)
+        app.router.add_get("/status", self._status_route)
+        app.router.add_post("/photo", self._photo_route)
+        app.router.add_post("/webcam", self._webcam_route)
+        app.router.add_post("/preview", self._preview_route)
+        app.router.add_get("/seen/{camera}.jpg", self._seen_route)
+        runner = web.AppRunner(app, access_log=None)
+        await runner.setup()
+        await web.TCPSite(runner, "0.0.0.0", port).start()
+        logger.info(f"📷 camera page on ingress port {port} (\"Lola camera\" in Home Assistant); webcam: "
+                    + (WEBCAM_ENTITY or "on his PC (LolaPC)") + f", switch {WEBCAM_SWITCH}")
+
+    async def _port(self) -> int:
+        """The ingress port the Supervisor picked for us (host network: config says 0)."""
+        if os.environ.get("CAMERA_PORT"):   # (tests)
+            return int(os.environ["CAMERA_PORT"])
+        token = os.environ.get("SUPERVISOR_TOKEN")
+        if not token:
+            return 0
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as http:
+                async with http.get("http://supervisor/addons/self/info",
+                                    headers={"Authorization": f"Bearer {token}"}) as r:
+                    data = await r.json()
+            return int((data.get("data") or {}).get("ingress_port") or 0)
+        except Exception as e:
+            logger.warning(f"📷 couldn't ask the Supervisor for the ingress port: {e!r}")
+            return 0
+
+    @web.middleware
+    async def _only_ingress(self, request: web.Request, handler):
+        if request.remote not in self._allow:
+            return web.Response(status=403, text="Only through Home Assistant.")
+        return await handler(request)
+
+    async def _page(self, request: web.Request) -> web.Response:
+        return web.FileResponse(PAGE, headers={"Cache-Control": "no-cache"})
+
+    async def _ws(self, request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse(heartbeat=25, max_msg_size=12 * 1024 * 1024)
+        await ws.prepare(request)
+        self._pages.add(ws)
+        try:
+            await ws.send_json(await self.status())
+            async for msg in ws:
+                if msg.type != WSMsgType.TEXT:
+                    continue
+                try:
+                    data = json.loads(msg.data)
+                except ValueError:
+                    continue
+                if data.get("type") == "live":
+                    self._set_live(ws, bool(data.get("on")))
+                elif data.get("type") == "frame":
+                    future = self._replies.pop(data.get("id"), None)
+                    if future is not None and not future.done():
+                        future.set_result(data)
+        finally:
+            self._pages.discard(ws)
+            self._set_live(ws, False)
+        return ws
+
+    def _set_live(self, ws: web.WebSocketResponse, on: bool) -> None:
+        was = bool(self._live)
+        if ws in self._live:
+            self._live.remove(ws)
+        if on:
+            self._live.append(ws)
+        if bool(self._live) != was:
+            logger.info("📷 his phone camera is open (live view)" if self._live else "📷 his phone camera is closed")
+            asyncio.create_task(self._send_status())
+
+    async def _status_route(self, request: web.Request) -> web.Response:
+        return web.json_response(await self.status())
+
+    async def _photo_route(self, request: web.Request) -> web.Response:
+        """POST /photo (form: photo, note): Espen shows her a photo."""
+        form = await request.post()
+        field = form.get("photo")
+        if field is None or not hasattr(field, "file"):
+            return web.json_response({"ok": False, "message": "No photo came."}, status=400)
+        try:
+            jpeg = await asyncio.to_thread(_smaller, field.file.read())
+        except ValueError as e:
+            return web.json_response({"ok": False, "message": str(e)}, status=400)
+        note = str(form.get("note") or "").strip()[:NOTE_CHARS]
+        self._photo, self._photo_seen = (time.time(), jpeg), False
+        logger.info(f"📷 a photo from his phone ({len(jpeg) // 1024} KB"
+                    + (f", with a note of {len(note)} characters)" if note else ")"))
+        if self.on_photo is None:
+            return web.json_response({"ok": True, "message": "Sent. She sees it when she looks through your phone."})
+        try:
+            result = await self.on_photo(jpeg, note)
+        except Exception as e:
+            logger.warning(f"📷 showing her the photo failed: {e!r}")
+            result = "failed"
+        if result.startswith("ok"):
+            self._photo_seen = True
+            await self.note_seen("phone", [jpeg])
+            return web.json_response({"ok": True, "message": "She's seen it."})
+        logger.info(f"📷 she didn't get to see the photo: {result}")
+        return web.json_response({"ok": False, "message": _photo_problem(result)})
+
+    async def _webcam_route(self, request: web.Request) -> web.Response:
+        """POST /webcam {on}: Espen turns the webcam's switch on or off."""
+        on = bool((await request.json()).get("on"))
+        domain = WEBCAM_SWITCH.split(".", 1)[0]
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as http:
+                async with http.post(f"{ha_agent.HA_API}/services/{domain}/turn_{'on' if on else 'off'}",
+                                     json={"entity_id": WEBCAM_SWITCH}, headers=ha_agent._headers()) as r:
+                    ok = r.status < 300
+        except Exception as e:
+            logger.warning(f"📷 couldn't switch the webcam: {e!r}")
+            ok = False
+        if ok:
+            logger.info(f"📷 webcam switched {'on' if on else 'off'} on the camera page")
+        status = await self.status()
+        await self._send_status(status)
+        return web.json_response(status, status=200 if ok else 502)
+
+    async def _preview_route(self, request: web.Request) -> web.Response:
+        """POST /preview: the webcam's picture now, for Espen only (she doesn't get it)."""
+        result, frames = await self._webcam(for_her=False)
+        if not frames:
+            return web.json_response({"ok": False, "message": result.get("reason") or "No picture."})
+        return web.Response(body=frames[0], content_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    async def _seen_route(self, request: web.Request) -> web.Response:
+        seen = self._seen.get(request.match_info["camera"])
+        if seen is None:
+            raise web.HTTPNotFound()
+        return web.Response(body=seen[1], content_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    # ---------- what the page is told ----------
+
+    async def status(self) -> dict:
+        return {
+            "type": "status",
+            "phone": {"live": bool(self._live), "photo_age": self._photo_age()},
+            "webcam": {"source": "ha" if WEBCAM_ENTITY else "pc", "entity": WEBCAM_ENTITY,
+                       "pc": PC_LINK.connected, "switch": WEBCAM_SWITCH, "allowed": await self._switch_state()},
+            "seen": {camera: int(at * 1000) for camera, (at, _) in self._seen.items()},
+        }
+
+    async def _send_status(self, status: dict | None = None) -> None:
+        await self._broadcast(status or await self.status())
+
+    async def _broadcast(self, message: dict) -> None:
+        for ws in list(self._pages):
+            try:
+                await ws.send_json(message)
+            except Exception:
+                pass
+
+    async def note_seen(self, camera: str, frames: list[bytes]) -> None:
+        """She saw these: her room's screen shows them, and so does the page."""
+        self._seen[camera] = (time.time(), frames[0])
+        try:
+            await asyncio.to_thread(save_look_files, frames)
+        except OSError as e:
+            logger.warning(f"📷 couldn't save the look files: {e!r}")
+        await self._broadcast({"type": "looked", "camera": camera, "at": int(time.time() * 1000)})
+
+    # ---------- her looking ----------
+
+    async def look_with_frames(self, camera: str) -> tuple[dict, list[bytes]]:
+        """She looks through a camera (one of CAMERA_NAMES). Returns (what happened, the JPEGs):
+        ok true with camera and kind (live, photo + age_s, webcam), or ok false and a reason
+        she can say."""
+        camera = camera if camera in CAMERA_NAMES else "phone"
+        result, frames = await (self._phone() if camera == "phone" else self._webcam(for_her=True))
+        if frames:
+            await self.note_seen(camera, frames)
+        return result, frames
+
+    async def _phone(self) -> tuple[dict, list[bytes]]:
+        age = self._photo_age()
+        if age is not None and age < PHOTO_NEW_S and not self._photo_seen:
+            return self._use_photo(age)
+        if self._live:
+            jpeg, problem = await self._snap()
+            if jpeg:
+                logger.info("📷 she looks through his phone (live)")
+                return {"ok": True, "camera": "phone", "kind": "live"}, [jpeg]
+            if age is None:
+                return {"ok": False, "camera": "phone", "reason": problem}, []
+        if age is not None:
+            return self._use_photo(age)
+        return {"ok": False, "camera": "phone", "reason": PHONE_CLOSED}, []
+
+    def _use_photo(self, age: float) -> tuple[dict, list[bytes]]:
+        self._photo_seen = True
+        logger.info(f"📷 she looks at the photo from his phone ({age:.0f}s old)")
+        return {"ok": True, "camera": "phone", "kind": "photo", "age_s": round(age)}, [self._photo[1]]
+
+    def _photo_age(self) -> float | None:
+        if self._photo is None:
+            return None
+        age = time.time() - self._photo[0]
+        if age > PHOTO_KEEP_S:
+            self._photo = None
+            return None
+        return age
+
+    async def _snap(self) -> tuple[bytes | None, str]:
+        """One picture from the newest page with live view on."""
+        ws = self._live[-1]
+        job_id = next(self._ids)
+        future = asyncio.get_running_loop().create_future()
+        self._replies[job_id] = future
+        try:
+            await ws.send_json({"type": "snap", "id": job_id})
+            reply = await asyncio.wait_for(future, SNAP_S)
+        except (asyncio.TimeoutError, ConnectionError, RuntimeError):
+            self._replies.pop(job_id, None)
+            return None, "Espen's phone didn't answer in time."
+        if reply.get("error"):
+            return None, f"Espen's phone couldn't take a picture ({str(reply['error'])[:200]})."
+        try:
+            jpeg = base64.b64decode(reply.get("jpeg") or "")
+        except (ValueError, TypeError):
+            jpeg = b""
+        if not jpeg.startswith(b"\xff\xd8"):
+            return None, "No picture came from Espen's phone."
+        return jpeg, ""
+
+    async def _webcam(self, for_her: bool) -> tuple[dict, list[bytes]]:
+        if for_her:
+            state = await self._switch_state()
+            if state != "on":
+                reason = ("The webcam is switched off, so you can't look through it right now." if state == "off" else
+                          f"The webcam's switch ({WEBCAM_SWITCH}) isn't set up in Home Assistant, so you can't look through it.")
+                return {"ok": False, "camera": "webcam", "reason": reason}, []
+        jpeg, problem = await (self._ha_snapshot() if WEBCAM_ENTITY else self._pc_webcam(for_her))
+        if not jpeg:
+            return {"ok": False, "camera": "webcam", "reason": problem}, []
+        try:
+            jpeg = await asyncio.to_thread(_smaller, jpeg)
+        except ValueError as e:
+            return {"ok": False, "camera": "webcam", "reason": str(e)}, []
+        if for_her:
+            logger.info("📷 she looks through the webcam" + (f" ({WEBCAM_ENTITY})" if WEBCAM_ENTITY else " (on his PC)"))
+        return {"ok": True, "camera": "webcam", "kind": "webcam"}, [jpeg]
+
+    async def _ha_snapshot(self) -> tuple[bytes | None, str]:
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=WEBCAM_S)) as http:
+                async with http.get(f"{ha_agent.HA_API}/camera_proxy/{WEBCAM_ENTITY}",
+                                    headers=ha_agent._headers()) as r:
+                    if r.status != 200:
+                        return None, f"The webcam ({WEBCAM_ENTITY}) gave no picture (HTTP {r.status})."
+                    return await r.read(), ""
+        except Exception as e:
+            logger.warning(f"📷 couldn't get a picture from {WEBCAM_ENTITY}: {e!r}")
+            return None, "The webcam didn't answer."
+
+    async def _pc_webcam(self, for_her: bool) -> tuple[bytes | None, str]:
+        if not PC_LINK.connected:
+            return None, "The webcam is on Espen's PC, and his PC app (LolaPC) isn't running."
+        reply = await PC_LINK.ask({"what": "webcam", "for": "her" if for_her else "espen"}, WEBCAM_S)
+        if reply is None:
+            return None, "Espen's PC didn't answer in time."
+        if reply.get("error"):
+            return None, str(reply["error"])[:300]
+        if reply.get("what") != "webcam":   # (an older LolaPC answers every job with his screen)
+            return None, "LolaPC on Espen's PC is an older version without the webcam."
+        try:
+            frames = [base64.b64decode(f) for f in reply.get("frames") or []]
+        except (ValueError, TypeError):
+            frames = []
+        if not frames:
+            return None, "No picture came from the webcam."
+        return frames[0], ""
+
+    async def _switch_state(self) -> str:
+        """The webcam switch: on, off, missing (no such entity) or unknown (couldn't ask)."""
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as http:
+                async with http.get(f"{ha_agent.HA_API}/states/{WEBCAM_SWITCH}", headers=ha_agent._headers()) as r:
+                    if r.status == 404:
+                        return "missing"
+                    if r.status != 200:
+                        return "unknown"
+                    state = (await r.json()).get("state")
+        except Exception:
+            return "unknown"
+        return state if state in ("on", "off") else "missing"
+
+
+def _smaller(data: bytes) -> bytes:
+    """A JPEG no bigger than LONGEST_SIDE, the right way up. Without Pillow, JPEGs go as they are."""
+    if Image is None:
+        if not data.startswith(b"\xff\xd8"):
+            raise ValueError("That isn't a JPEG picture.")
+        return data
+    try:
+        image = Image.open(io.BytesIO(data))
+        image.load()
+    except Exception:
+        raise ValueError("That picture couldn't be read.")
+    upright = image.getexif().get(0x0112, 1) in (0, 1)   # (EXIF orientation: no turning needed)
+    if upright and max(image.size) <= LONGEST_SIDE and data.startswith(b"\xff\xd8") and image.mode in ("RGB", "L"):
+        return data
+    image = ImageOps.exif_transpose(image)
+    image.thumbnail((LONGEST_SIDE, LONGEST_SIDE))
+    out = io.BytesIO()
+    image.convert("RGB").save(out, "JPEG", quality=85)
+    return out.getvalue()
+
+
+def _photo_problem(result: str) -> str:
+    """What the page says when she didn't get to see his photo (_say_unprompted's answers)."""
+    if result == "busy":
+        return "She's busy right now. Ask her to look at it: it's waiting for her for a few minutes."
+    if result == "no device connected":
+        return "Her speaker isn't connected. Ask her to look at it later: it waits a few minutes."
+    if result == "direct brain off":
+        return "She only sees photos while her direct brain is on (input_boolean.lola_direct_brain)."
+    if result == "not her":
+        return "She isn't the one answering right now."
+    return f"She couldn't look at it ({result}). Ask her to look at it: it waits a few minutes."
+
+
+CAMERAS = Cameras()

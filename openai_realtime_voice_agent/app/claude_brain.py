@@ -26,6 +26,10 @@ Pictures stay in her conversation for PICTURE_TURNS of her turns, then make way 
 note that she saw something there (each later turn sends the whole conversation again,
 pictures included).
 
+She looks through cameras too (look_through_camera: Espen's phone, the room webcam; see
+cameras.py), and a photo he sends her from his phone comes with the turn itself
+(Brains.ask(images=...)). That replaces his look_at_camera script while this brain answers.
+
 Her replies are streamed: each piece of text goes to her voice as Claude writes it
 (Brains.ask(on_text=...), spoken through ha_agent.StreamedReply), so she starts talking
 at her first sentence, and what she says before using a tool ("let me look") is said
@@ -52,6 +56,7 @@ from typing import Any, Awaitable, Callable
 import aiohttp
 
 from app import memory
+from app.cameras import CAMERA_NAMES, CAMERAS
 from app.ha_agent import HA_API, HAConversationAgent, _headers
 from app.pc_link import PC_LINK, WHAT as LOOK_KINDS
 from app.persona import CONFIG as PERSONA
@@ -104,11 +109,28 @@ LOOK_TOOL = {
         "required": ["what"],
     },
 }
+CAMERA_TOOL_NAME = "look_through_camera"
+OLD_CAMERA_SCRIPT = "look_at_camera"   # Home Assistant's script (the old phone app): this replaces it
+CAMERA_TOOL = {
+    "name": CAMERA_TOOL_NAME,
+    "description": (
+        "Look through a camera. You see the picture yourself. camera: 'phone' for Espen's phone "
+        "(while he has the Lola camera page open in the Home Assistant app, or a photo he just "
+        "sent you): what he's holding up or pointing at when it isn't on his PC screen; 'webcam' "
+        "for the room webcam (only while he has it switched on)."),
+    "input_schema": {
+        "type": "object",
+        "properties": {"camera": {"type": "string", "enum": list(CAMERA_NAMES)}},
+        "required": ["camera"],
+    },
+}
 PICTURE_GONE = "(You saw this earlier; the picture itself is no longer in front of you.)"
 
 # Where the pieces of her reply go as she writes it (Brains.ask(on_text=...)), for this turn
 # only: set per task, so her diary request, which runs in a task of its own, is never spoken.
 _ON_TEXT: ContextVar[Callable[[str], Awaitable[None]] | None] = ContextVar("lola_on_text", default=None)
+# Pictures shown to her with this turn's words (Brains.ask(images=...)), e.g. a photo he sent.
+_SHOWN: ContextVar[tuple[bytes, ...]] = ContextVar("lola_shown", default=())
 
 
 # ---------- her agent's settings (Home Assistant's config folder) ----------
@@ -282,6 +304,21 @@ def _caption(look: dict) -> str:
     return text
 
 
+def _camera_caption(look: dict) -> str:
+    if look.get("camera") == "webcam":
+        return "Through the room webcam, just now."
+    if look.get("kind") == "photo":
+        age = int(look.get("age_s") or 0)
+        when = "just now" if age < 60 else f"{age // 60} minute{'s' if age >= 120 else ''} ago"
+        return f"A photo Espen sent you from his phone ({when})."
+    return "Through Espen's phone camera, just now."
+
+
+def _image(jpeg: bytes) -> dict:
+    return {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                        "data": base64.b64encode(jpeg).decode("ascii")}}
+
+
 class ClaudeBrain(HAConversationAgent):
     """Her agent's conversation logic, with Claude asked directly (see the module docstring)."""
 
@@ -314,17 +351,23 @@ class ClaudeBrain(HAConversationAgent):
                         if conversation is None or conversation != self._conversation else self._settings)
             async with (HATools(settings.apis) if settings.apis else _NoTools()) as tools:
                 look = tools.drop(LOOK_TOOL_NAME)   # she looks through the add-on instead (sees the pictures)
+                tools.drop(OLD_CAMERA_SCRIPT)       # likewise: look_through_camera
                 if conversation is None or conversation != self._conversation:
                     await self._start(settings, tools)
                     mark, pictures_mark = 0, 0
                 self._turns += 1
                 self._forget_old_pictures()
                 now = memory.now()
-                self._history.append({"role": "user", "content": [
+                content = [
                     {"type": "text", "text": f"Current time is {now:%H:%M:%S}. Today's date is {now:%Y-%m-%d}."},
                     {"type": "text", "text": text},
-                ]})
-                speech, used = await self._answer(tools, ([LOOK_TOOL] if look else []) + tools.schemas)
+                ]
+                shown = _SHOWN.get()
+                if shown:
+                    content += [_image(jpeg) for jpeg in shown]
+                    self._pictures.append((self._turns, content))
+                self._history.append({"role": "user", "content": content})
+                speech, used = await self._answer(tools, ([LOOK_TOOL] if look else []) + [CAMERA_TOOL] + tools.schemas)
         except BaseException:
             # A failed or dropped turn leaves no trace, so the next one starts clean.
             del self._history[mark:]
@@ -405,6 +448,8 @@ class ClaudeBrain(HAConversationAgent):
         try:
             if block.name == LOOK_TOOL_NAME:
                 result["content"] = await self._look(str(arguments.get("what") or "screen"))
+            elif block.name == CAMERA_TOOL_NAME:
+                result["content"] = await self._camera(str(arguments.get("camera") or "phone"))
             elif tools.has(block.name):
                 self.acted = True
                 text, error = await tools.call(block.name, arguments)
@@ -422,10 +467,15 @@ class ClaudeBrain(HAConversationAgent):
         look, frames = await PC_LINK.look_with_frames(what)
         if not look.get("ok"):
             return str(look.get("reason") or "You couldn't look just now.")
-        blocks: list[dict] = [{"type": "text", "text": _caption(look)}]
-        blocks += [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
-                                                "data": base64.b64encode(jpeg).decode("ascii")}}
-                   for jpeg in frames]
+        blocks: list[dict] = [{"type": "text", "text": _caption(look)}] + [_image(jpeg) for jpeg in frames]
+        self._pictures.append((self._turns, blocks))
+        return blocks
+
+    async def _camera(self, camera: str) -> list[dict] | str:
+        look, frames = await CAMERAS.look_with_frames(camera)
+        if not look.get("ok"):
+            return str(look.get("reason") or "You couldn't look just now.")
+        blocks: list[dict] = [{"type": "text", "text": _camera_caption(look)}] + [_image(jpeg) for jpeg in frames]
         self._pictures.append((self._turns, blocks))
         return blocks
 
@@ -459,6 +509,7 @@ class ClaudeBrain(HAConversationAgent):
 
     async def _end_after_quiet(self, conversation: str | None) -> None:
         _ON_TEXT.set(None)   # her diary entry is never said out loud
+        _SHOWN.set(())       # (and the turn's pictures aren't shown again with the diary request)
         await super()._end_after_quiet(conversation)
 
     async def _model_args(self, settings: AgentSettings) -> dict[str, Any]:
@@ -571,13 +622,18 @@ class Brains:
         return self._last.conversation
 
     async def ask(self, text: str, context: str, situation: str = "", kind: str = "speech", aside: str = "",
-                  on_text: Callable[[str], Awaitable[None]] | None = None) -> str:
+                  on_text: Callable[[str], Awaitable[None]] | None = None, images: list[bytes] | None = None) -> str:
         """on_text: gets each piece of her reply as it's written, to be spoken at once (only
         the direct brain streams; her agent's reply comes back whole, for the caller to speak).
+        images: JPEGs she's shown with the words. Only the direct brain can see them, so then
+        there's no falling back to her agent (it raises instead).
         Returns all she said."""
-        if await DIRECT.wanted():
+        direct = await DIRECT.wanted()
+        if images and not direct:
+            raise RuntimeError("only her direct brain can see pictures, and it's off")
+        if direct:
             self.direct.acted = self.direct.spoke = False
-            token = _ON_TEXT.set(on_text)
+            token, shown = _ON_TEXT.set(on_text), _SHOWN.set(tuple(images or ()))
             try:
                 reply = await self.direct.ask(text, context, situation, kind=kind, aside=aside)
                 self._last = self.direct
@@ -586,12 +642,14 @@ class Brains:
                 raise
             except Exception as e:
                 # She may already have switched something, or said part of her answer:
-                # asking her agent now would do it twice.
-                if self.direct.acted or self.direct.spoke:
-                    logger.warning(f"🧠✨ direct brain failed after {'using a tool' if self.direct.acted else 'starting to speak'}: {e!r}")
+                # asking her agent now would do it twice. (And her agent can't see pictures.)
+                if self.direct.acted or self.direct.spoke or images:
+                    why = "using a tool" if self.direct.acted else "starting to speak" if self.direct.spoke else "being shown a picture"
+                    logger.warning(f"🧠✨ direct brain failed after {why}: {e!r}")
                     raise
                 logger.warning(f"🧠✨ direct brain failed, her agent answers this turn: {e!r}")
             finally:
                 _ON_TEXT.reset(token)
+                _SHOWN.reset(shown)
         self._last = self.agent
         return await self.agent.ask(text, context, situation, kind=kind, aside=aside)
