@@ -29,8 +29,9 @@ from app.cameras import CAMERAS
 from app.claude_brain import DIRECT, Brains
 from app.ha_agent import MODE as AGENT_MODE, AgentReplies
 from app import memory
-from app.active_mode import ACTIVE
+from app.active_mode import ACTIVE, is_quiet
 from app.pc_link import PC_LINK
+from app.watch_mode import WATCH
 from app.mic_test import MIC_TEST
 from app.recent_mic import RECENT_MIC
 from app.transcribe import make_english
@@ -898,7 +899,8 @@ class WebSocketHandler:
 
         phase_emitter.set_stale_speech_handler(_on_stale_speech)
 
-        async def _say_unprompted(prompt: str, wait_s: int, agent_text: str, images: list[bytes] | None = None) -> str:
+        async def _say_unprompted(prompt: str, wait_s: int, agent_text: str, images: list[bytes] | None = None,
+                                  kind: str = "unprompted", only_her: bool = False) -> str:
             """Have the assistant speak up out loud without being asked. Waits up to
             `wait_s` seconds for a conversation in progress to finish, else gives up
             ("busy").
@@ -909,6 +911,8 @@ class WebSocketHandler:
             own character, gets `agent_text` as a turn marked as not said by the user.
             images: pictures shown to her with agent_text; only her direct brain sees
             them, so with images it's her agent's way or nothing ("not her").
+            kind: for her chat log. only_her: never the realtime model (watch_mode.py).
+            Returns "ok…", "quiet" (she chose to say nothing), "busy", or what went wrong.
             """
             if not self._websockets:
                 return "no device connected"
@@ -922,17 +926,19 @@ class WebSocketHandler:
                 return "busy"
             if ha_agent is not None:
                 await _sync_agent_mode()   # its switch may have changed since the last wake
-            if images and not AGENT_MODE.active:
+            if (images or only_her) and not AGENT_MODE.active:
                 return "not her"
             if AGENT_MODE.active:
                 try:
                     reply = await ha_agent.ask(agent_text, avatar_instructions(for_agent=True), _situation(),
-                                               kind="unprompted", images=images)
+                                               kind=kind, images=images)
                 except Exception as e:
                     logger.warning(f"🧠 the agent couldn't speak up: {e!r}")
                     return "agent failed"
                 if not reply:
                     return "the agent had nothing to say"
+                if is_quiet(reply):
+                    return "quiet"
                 if phase_emitter._current not in (None, "idle"):   # someone started talking meanwhile
                     return "busy"
                 phase_emitter.note_device_mic_closed()
@@ -997,6 +1003,15 @@ class WebSocketHandler:
                             "The photo is in front of you; react to it.)"))
 
         CAMERAS.on_photo = _show_photo
+
+        async def _watch_remark(text: str) -> str:
+            """Watching a film together (watch_mode.py): a moment she may remark on. Only if
+            she's free right now; the film's pictures and notes come with her turn."""
+            if ha_agent is None or not await DIRECT.wanted():
+                return "direct brain off"
+            return await _say_unprompted("", wait_s=0, agent_text=text, kind="watch", only_her=True)
+
+        WATCH.on_remark = _watch_remark
         MIC_TEST.connect(self._send_phase,
                          lambda: bool(self._websockets) and phase_emitter._current in (None, "idle") and not ACTIVE.on)
 

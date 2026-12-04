@@ -117,7 +117,7 @@ class HAConversationAgent:
         why this is for her)."""
         await self._learn_time_zone()
         async with self._lock:
-            new = self._conversation_id is None or time.monotonic() - self._last > CONVERSATION_IDLE_S
+            new = self._conversation_id is None or time.monotonic() - self._last > self._idle_s()
             hidden = ""
             work = WORK.text()   # what she's doing in Lola Work on his PC, if anything (work_status.py)
             work_sig = WORK.signature()
@@ -144,16 +144,23 @@ class HAConversationAgent:
             memory.log_turn(self._conversation_id, kind, text, hidden, speech)
             if not is_quiet(speech):   # what she only overheard doesn't count as having talked
                 memory.touch_talked()
-                self._espen_spoke = self._espen_spoke or kind == "speech"
+                self._espen_spoke = self._espen_spoke or kind in ("speech", "watch")   # (a film together counts)
         if self._ending:
             self._ending.cancel()
         self._ending = asyncio.create_task(self._end_after_quiet(self._conversation_id))
         return speech
 
+    def _idle_s(self) -> float:
+        """How long a conversation stays open without a turn (claude_brain.py: longer while
+        they watch a film)."""
+        return CONVERSATION_IDLE_S
+
     async def _end_after_quiet(self, conversation: str | None) -> None:
-        """After CONVERSATION_IDLE_S without a turn, the conversation is over: ask her for
-        her diary entry in it (only if Espen took part, not for announcements alone)."""
-        await asyncio.sleep(CONVERSATION_IDLE_S)
+        """After _idle_s() without a turn, the conversation is over: ask her for her diary
+        entry in it (only if Espen took part, not for announcements alone)."""
+        await asyncio.sleep(self._idle_s())
+        while (left := self._idle_s() - (time.monotonic() - self._last)) > 0:   # (watching started meanwhile)
+            await asyncio.sleep(left)
         async with self._lock:
             if conversation is None or conversation != self._conversation_id:
                 return

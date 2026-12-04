@@ -54,6 +54,7 @@ from app import memory, room_publish, work_memory
 from app.active_mode import ACTIVE
 from app.mic_test import MIC_TEST
 from app.pc_link import PC_LINK
+from app.watch_mode import WATCH
 from app.persona import CONFIG as PERSONA
 from app.work_status import WORK
 
@@ -193,6 +194,7 @@ class AvatarHub:
         app.router.add_put("/voiceprint", self._put_voiceprint)
         app.router.add_get("/pc/wait", PC_LINK.handle_wait)      # his PC (LolaPC): see pc_link.py
         app.router.add_post("/pc/reply", PC_LINK.handle_reply)
+        app.router.add_post("/pc/watch", WATCH.handle_pc)          # its pictures while watching a film: watch_mode.py
         app.router.add_get("/work/memory", work_memory.get_memory)   # Lola Work: see work_memory.py
         app.router.add_post("/work/notes", work_memory.post_notes)
         app.router.add_post("/work/diary", work_memory.post_diary)

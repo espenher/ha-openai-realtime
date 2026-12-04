@@ -23,6 +23,9 @@ Webcam (the room webcam)
 Every look is saved as the look files her room's screen shows (/media/look_N.jpg), and the
 page shows him what she saw (the last picture per camera, kept in memory only).
 
+Watch together (watch_mode.py): the page starts and stops it, sets how chatty she is and the
+TV's four corners in the webcam picture, and shows the newest picture she got.
+
 Her direct brain looks with look_with_frames() (claude_brain.py's look_through_camera).
 """
 
@@ -44,6 +47,7 @@ from aiohttp import WSMsgType, web
 
 from app import ha_agent
 from app.pc_link import PC_LINK, save_look_files
+from app.watch_mode import CHATTINESS, PLACES, WATCH
 
 try:
     from PIL import Image, ImageOps
@@ -97,6 +101,10 @@ class Cameras:
         app.router.add_post("/webcam", self._webcam_route)
         app.router.add_post("/preview", self._preview_route)
         app.router.add_get("/seen/{camera}.jpg", self._seen_route)
+        app.router.add_post("/watch", self._watch_route)
+        app.router.add_post("/watch/settings", self._watch_settings_route)
+        app.router.add_post("/watch/cut", self._watch_cut_route)
+        app.router.add_get("/watch/newest.jpg", self._watch_newest_route)
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
         await web.TCPSite(runner, "0.0.0.0", port).start()
@@ -187,7 +195,7 @@ class Cameras:
         except Exception as e:
             logger.warning(f"📷 showing her the photo failed: {e!r}")
             result = "failed"
-        if result.startswith("ok"):
+        if result.startswith("ok") or result == "quiet":   # (quiet: she saw it and said nothing)
             self._photo_seen = True
             await self.note_seen("phone", [jpeg])
             return web.json_response({"ok": True, "message": "She's seen it."})
@@ -219,6 +227,53 @@ class Cameras:
             return web.json_response({"ok": False, "message": result.get("reason") or "No picture."})
         return web.Response(body=frames[0], content_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
+    async def _watch_route(self, request: web.Request) -> web.Response:
+        """POST /watch {on, where, title}: Espen starts or stops watching together."""
+        data = await request.json()
+        if data.get("on"):
+            where = data.get("where") if data.get("where") in PLACES else None
+            ok, message = await WATCH.start(where, str(data.get("title") or ""))
+        else:
+            await WATCH.stop("Espen stopped it on the camera page")
+            ok, message = True, "Stopped."
+        return web.json_response({"ok": ok, "message": message, **await self.status()})
+
+    async def _watch_settings_route(self, request: web.Request) -> web.Response:
+        """POST /watch/settings {chattiness, corners | whole}."""
+        data = await request.json()
+        WATCH.change(chattiness=data.get("chattiness") if data.get("chattiness") in CHATTINESS else None,
+                     corners=data.get("corners"), whole=bool(data.get("whole")))
+        status = await self.status()
+        await self._send_status(status)
+        return web.json_response(status)
+
+    async def _watch_cut_route(self, request: web.Request) -> web.Response:
+        """POST /watch/cut {corners}: the webcam picture cut out by these corners, as she'd get
+        it while watching (for Espen only: she doesn't get it)."""
+        data = await request.json()
+        if WEBCAM_ENTITY:
+            return web.json_response({"ok": False, "message": "Watching the TV needs the USB webcam on your PC."})
+        if not PC_LINK.connected:
+            return web.json_response({"ok": False, "message": "Lola PC isn't running on your PC."})
+        reply = await PC_LINK.ask({"what": "webcam", "for": "espen", "corners": data.get("corners")}, WEBCAM_S)
+        if reply is None or reply.get("error") or reply.get("what") != "webcam":
+            message = ("Your PC didn't answer in time." if reply is None else str(reply.get("error") or
+                       "Lola PC on your PC is an older version: restart it."))[:300]
+            return web.json_response({"ok": False, "message": message})
+        try:
+            jpeg = base64.b64decode((reply.get("frames") or [""])[0])
+        except (ValueError, TypeError):
+            jpeg = b""
+        if not jpeg.startswith(b"\xff\xd8"):
+            return web.json_response({"ok": False, "message": "No picture came from the webcam."})
+        return web.Response(body=jpeg, content_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    async def _watch_newest_route(self, request: web.Request) -> web.Response:
+        jpeg = WATCH.newest_picture()
+        if jpeg is None:
+            raise web.HTTPNotFound()
+        return web.Response(body=jpeg, content_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
     async def _seen_route(self, request: web.Request) -> web.Response:
         seen = self._seen.get(request.match_info["camera"])
         if seen is None:
@@ -234,10 +289,12 @@ class Cameras:
             "webcam": {"source": "ha" if WEBCAM_ENTITY else "pc", "entity": WEBCAM_ENTITY,
                        "pc": PC_LINK.connected, "switch": WEBCAM_SWITCH, "allowed": await self._switch_state()},
             "seen": {camera: int(at * 1000) for camera, (at, _) in self._seen.items()},
+            "watch": WATCH.status(),
         }
 
     async def _send_status(self, status: dict | None = None) -> None:
-        await self._broadcast(status or await self.status())
+        if self._pages:
+            await self._broadcast(status or await self.status())
 
     async def _broadcast(self, message: dict) -> None:
         for ws in list(self._pages):
@@ -416,3 +473,4 @@ def _photo_problem(result: str) -> str:
 
 
 CAMERAS = Cameras()
+WATCH.on_change = CAMERAS._send_status   # (the page shows how watching goes)

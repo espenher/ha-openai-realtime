@@ -270,8 +270,9 @@ _pruned_on = None
 
 def log_turn(conversation: str | None, kind: str, heard: str, hidden: str, reply: str) -> None:
     """One turn. kind: "speech" (what speech-to-text heard from Espen), "unprompted"
-    (something she was told to speak up about), "diary" (the end-of-conversation
-    request) or "overheard" (active mode heard him but didn't ask her; no reply).
+    (something she was told to speak up about), "watch" (a moment in a film they watch
+    together, watch_mode.py), "diary" (the end-of-conversation request) or "overheard"
+    (active mode heard him but didn't ask her; no reply).
     hidden: what was put in front of it, which Espen didn't say."""
     global _pruned_on
     try:

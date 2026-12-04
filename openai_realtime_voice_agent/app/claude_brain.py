@@ -30,6 +30,10 @@ She looks through cameras too (look_through_camera: Espen's phone, the room webc
 cameras.py), and a photo he sends her from his phone comes with the turn itself
 (Brains.ask(images=...)). That replaces his look_at_camera script while this brain answers.
 
+She can watch a film with him (watch_together; see watch_mode.py). While they watch, each
+turn brings the film's newest notes and pictures, her conversation stays open longer, and
+its cache lasts an hour.
+
 Her replies are streamed: each piece of text goes to her voice as Claude writes it
 (Brains.ask(on_text=...), spoken through ha_agent.StreamedReply), so she starts talking
 at her first sentence, and what she says before using a tool ("let me look") is said
@@ -60,6 +64,7 @@ from app.cameras import CAMERA_NAMES, CAMERAS
 from app.ha_agent import HA_API, HAConversationAgent, _headers
 from app.pc_link import PC_LINK, WHAT as LOOK_KINDS
 from app.persona import CONFIG as PERSONA
+from app.watch_mode import WATCH, WATCH_IDLE_S
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +127,26 @@ CAMERA_TOOL = {
         "type": "object",
         "properties": {"camera": {"type": "string", "enum": list(CAMERA_NAMES)}},
         "required": ["camera"],
+    },
+}
+WATCH_TOOL_NAME = "watch_together"
+WATCH_TOOL = {
+    "name": WATCH_TOOL_NAME,
+    "description": (
+        "Start or stop watching a film or show together with Espen. While you watch, pictures "
+        "from it come to you every so often, with short notes on what's been on screen, and you "
+        "may get a turn to comment at good moments. where: 'tv' for the TV (the room webcam "
+        "pointed at it) or 'pc' for his PC screen; leave it out to use the last place. title: "
+        "the film's or show's name, if you know it (also to set it while watching). Use 'stop' "
+        "when you're done watching."),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["start", "stop"]},
+            "where": {"type": "string", "enum": ["tv", "pc"]},
+            "title": {"type": "string"},
+        },
+        "required": ["action"],
     },
 }
 PICTURE_GONE = "(You saw this earlier; the picture itself is no longer in front of you.)"
@@ -365,9 +390,15 @@ class ClaudeBrain(HAConversationAgent):
                 shown = _SHOWN.get()
                 if shown:
                     content += [_image(jpeg) for jpeg in shown]
+                watching, film, watch_mark = WATCH.for_turn()   # watching a film together: what's new in it
+                if watching:
+                    content += [{"type": "text", "text": watching}] + [_image(jpeg) for jpeg in film]
+                if shown or film:
                     self._pictures.append((self._turns, content))
                 self._history.append({"role": "user", "content": content})
-                speech, used = await self._answer(tools, ([LOOK_TOOL] if look else []) + [CAMERA_TOOL] + tools.schemas)
+                speech, used = await self._answer(
+                    tools, ([LOOK_TOOL] if look else []) + [CAMERA_TOOL, WATCH_TOOL] + tools.schemas)
+                WATCH.told(watch_mark)
         except BaseException:
             # A failed or dropped turn leaves no trace, so the next one starts clean.
             del self._history[mark:]
@@ -390,6 +421,7 @@ class ClaudeBrain(HAConversationAgent):
         self._settings = settings
         self._conversation = f"direct-{uuid.uuid4().hex[:16]}"
         self._history, self._pictures, self._turns = [], [], 0
+        WATCH.new_conversation()   # (a new conversation hasn't had the film's notes)
         logger.info(f"🧠✨ direct brain, new conversation: {settings.model}, her prompt {len(prompt)} characters, "
                     f"tools from {', '.join(settings.apis) or 'nothing'} ({len(tools.schemas)})")
 
@@ -416,6 +448,8 @@ class ClaudeBrain(HAConversationAgent):
             self.spoke = True
             await on_text(piece)
         request = {**self._args, "system": self._system}
+        if WATCH.on and "cache_control" in request:   # watching: turns come minutes apart
+            request["cache_control"] = {"type": "ephemeral", "ttl": "1h"}
         if schemas or self._server_tools():
             request["tools"] = schemas + self._server_tools()
         for _ in range(MAX_ROUNDS):
@@ -450,6 +484,8 @@ class ClaudeBrain(HAConversationAgent):
                 result["content"] = await self._look(str(arguments.get("what") or "screen"))
             elif block.name == CAMERA_TOOL_NAME:
                 result["content"] = await self._camera(str(arguments.get("camera") or "phone"))
+            elif block.name == WATCH_TOOL_NAME:
+                result["content"] = await self._watch(arguments)
             elif tools.has(block.name):
                 self.acted = True
                 text, error = await tools.call(block.name, arguments)
@@ -478,6 +514,20 @@ class ClaudeBrain(HAConversationAgent):
         blocks: list[dict] = [{"type": "text", "text": _camera_caption(look)}] + [_image(jpeg) for jpeg in frames]
         self._pictures.append((self._turns, blocks))
         return blocks
+
+    async def _watch(self, arguments: dict) -> str:
+        if arguments.get("action") == "stop":
+            if not WATCH.on:
+                return "You weren't watching anything."
+            await WATCH.stop("she stopped it")
+            return "Stopped watching."
+        title = arguments.get("title")
+        ok, said = await WATCH.start(arguments.get("where"), str(title) if title is not None else None)
+        return said if ok else f"Couldn't start watching: {said}"
+
+    def _idle_s(self) -> float:
+        """While they watch a film, her conversation stays open between remarks."""
+        return WATCH_IDLE_S if WATCH.on else super()._idle_s()
 
     def _forget_old_pictures(self) -> None:
         kept = []

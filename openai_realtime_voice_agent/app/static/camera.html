@@ -11,6 +11,9 @@
   - Your phone: live view she can look through (the phone only sends a picture when she
     looks), and photos to show her.
   - Room webcam: her switch for it, and a preview only you see.
+  - Watch together: she watches a film with you (app/watch_mode.py), from the webcam pointed
+    at the TV or from your PC screen. Here you start and stop it, set how chatty she is, and
+    drag four dots onto the TV's corners in the webcam picture.
   - What she saw last.
 -->
 <style>
@@ -68,6 +71,18 @@
   .switch input:disabled + span { opacity: .45; }
   .shot { width: 100%; border-radius: 12px; margin-top: 12px; display: block; background: #000; }
   .note { background: var(--soft); border-radius: 12px; padding: 10px 12px; font-size: 14px; margin-top: 12px; }
+  select { width: 100%; font: inherit; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--line);
+    background: var(--bg); color: var(--text); min-height: 48px; }
+  .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }
+  .fields label { font-size: 13px; color: var(--muted); display: grid; gap: 4px; }
+  .fields .wide { grid-column: 1 / -1; }
+  .cornerView { position: relative; margin-top: 12px; touch-action: none; user-select: none; -webkit-user-select: none; }
+  .cornerView img { width: 100%; display: block; border-radius: 12px; background: #000; }
+  .cornerView svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  .cornerView polygon { fill: color-mix(in srgb, var(--accent) 18%, transparent); stroke: var(--accent); stroke-width: 2;
+    vector-effect: non-scaling-stroke; }
+  .handle { position: absolute; width: 30px; height: 30px; margin: -15px 0 0 -15px; border-radius: 50%; background: var(--accent);
+    border: 3px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,.5); touch-action: none; cursor: grab; }
   .offline { position: sticky; top: 0; z-index: 2; background: var(--bad); color: #fff; text-align: center; font-size: 14px;
     padding: 6px; border-radius: 0 0 10px 10px; margin: -16px -16px 12px; }
 </style>
@@ -108,6 +123,53 @@
     <div class="row"><button id="previewBtn">Preview (only you see it)</button></div>
     <p class="status" id="previewStatus" role="status"></p>
     <img class="shot" id="preview" alt="Webcam preview" hidden>
+  </section>
+
+  <section class="card">
+    <header><h2>Watch together</h2><span class="pill" id="watchState">Off</span></header>
+    <div class="fields">
+      <label>Where<select id="watchWhere">
+        <option value="tv">TV (the room webcam)</option>
+        <option value="pc">My PC screen</option>
+      </select></label>
+      <label>She talks<select id="watchChatty">
+        <option value="quiet">Rarely</option>
+        <option value="normal">Now and then</option>
+        <option value="chatty">More often</option>
+      </select></label>
+      <label class="wide">What you're watching (optional)<input type="text" id="watchTitle" maxlength="120"
+        placeholder="e.g. Alien (1979)" enterkeyhint="done" autocomplete="off"></label>
+    </div>
+    <div class="row"><button class="primary" id="watchBtn">Start watching</button></div>
+    <p class="hint" id="watchHint"></p>
+    <p class="status" id="watchStatus" role="status"></p>
+    <div id="watchNow" hidden>
+      <p class="hint" id="watchCounts"></p>
+      <img class="shot" id="watchImg" alt="The newest picture she got" hidden>
+      <div class="note" id="watchNote" hidden></div>
+    </div>
+
+    <div id="tvCorners">
+      <h3>The TV in the webcam picture</h3>
+      <p class="hint" id="cornersHint">She gets only the TV's picture, cut out and straightened. Set where it is once.</p>
+      <div class="row"><button id="cornersBtn">Set the TV's corners</button></div>
+      <div id="cornerBox" hidden>
+        <div class="cornerView" id="cornerView">
+          <img id="cornerImg" alt="The webcam's picture">
+          <svg viewBox="0 0 1 1" preserveAspectRatio="none"><polygon id="cornerPoly" points=""></polygon></svg>
+          <div class="handle" data-i="0"></div><div class="handle" data-i="1"></div>
+          <div class="handle" data-i="2"></div><div class="handle" data-i="3"></div>
+        </div>
+        <p class="hint">Drag the four dots onto the corners of the TV's picture.</p>
+        <div class="row">
+          <button class="primary" id="saveCorners">Save</button>
+          <button id="checkCut">See what she'd get</button>
+          <button id="wholePicture">Use the whole picture</button>
+        </div>
+        <img class="shot" id="cutImg" alt="What she'd get" hidden>
+      </div>
+      <p class="status" id="cornersStatus" role="status"></p>
+    </div>
   </section>
 
   <section class="card">
@@ -387,6 +449,194 @@ async function preview() {
   }
 }
 
+// ---------- watch together ----------
+
+let watchStarted = 0;            // when watching started (this page's clock), for the pill
+let wherePicked = false;         // he picked a place and hasn't started yet: keep his pick
+let corners = null;              // the dots, while setting the TV's corners
+const FALLBACK_CORNERS = [[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.8]];
+
+function json(body) { return { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }; }
+
+async function setWatching(on) {
+  const out = $("watchStatus"), button = $("watchBtn");
+  button.disabled = true;
+  out.className = "status wait";
+  out.textContent = on ? "Starting…" : "Stopping…";
+  try {
+    const response = await call("watch", json({ on, where: $("watchWhere").value, title: $("watchTitle").value.trim() }));
+    const data = await response.json();
+    if (data.type === "status") showStatus(data);
+    out.className = "status " + (data.ok ? "ok" : "bad");
+    out.textContent = data.message || "";
+  } catch {
+    out.className = "status bad";
+    out.textContent = "Couldn't reach Lola's add-on.";
+  }
+  button.disabled = false;
+}
+
+async function watchSettings(body) {
+  try {
+    const response = await call("watch/settings", json(body));
+    const data = await response.json();
+    if (data.type === "status") showStatus(data);
+    return true;
+  } catch {
+    $("cornersStatus").className = "status bad";
+    $("cornersStatus").textContent = "Couldn't reach Lola's add-on.";
+    return false;
+  }
+}
+
+function showWatch(watch) {
+  if (!watch) return;
+  const on = watch.on, pill = $("watchState");
+  if (on) watchStarted = Date.now() - watch.seconds * 1000;
+  if (on || !wherePicked) $("watchWhere").value = watch.where;
+  if (on) wherePicked = false;
+  if (document.activeElement !== $("watchChatty")) $("watchChatty").value = watch.chattiness;
+  if (on && document.activeElement !== $("watchTitle") && watch.title) $("watchTitle").value = watch.title;
+  $("watchBtn").textContent = on ? "Stop watching" : "Start watching";
+  $("watchBtn").classList.toggle("primary", !on);
+  pill.className = "pill" + (on ? " on" : "");
+  showWatchClock(watch);
+  $("watchHint").textContent = $("watchWhere").value === "tv"
+    ? "From the room webcam, pointed at the TV (its switch above has to be on). The webcam stays on while you watch."
+    : "From your PC screen (Lola PC). Netflix and the like in a browser can come out black.";
+  $("tvCorners").hidden = $("watchWhere").value !== "tv";
+  $("watchNow").hidden = !on;
+  if (on) {
+    $("watchCounts").textContent = `${watch.pictures} picture${watch.pictures === 1 ? "" : "s"} so far, ` +
+      `${watch.remarks} remark${watch.remarks === 1 ? "" : "s"}.` + (watch.dark ? " The picture is black right now: is the TV on?" : "");
+    const img = $("watchImg");
+    if (watch.pictures && img.dataset.n !== String(watch.pictures)) {
+      img.dataset.n = String(watch.pictures);
+      img.src = new URL(`watch/newest.jpg?n=${watch.pictures}`, base).toString();
+      img.hidden = false;
+    }
+    $("watchNote").hidden = !watch.last_note;
+    $("watchNote").textContent = watch.last_note ? `What she noted last: ${watch.last_note}` : "";
+  }
+  $("cornersHint").textContent = watch.corners
+    ? "She gets only the TV's picture, cut out by its corners and straightened."
+    : "She gets the whole webcam picture now. Set the TV's corners so she gets just the TV.";
+}
+
+function showWatchClock(watch = status && status.watch) {
+  const pill = $("watchState");
+  if (!watch || !watch.on) { pill.textContent = "Off"; return; }
+  const s = Math.max(0, Math.round((Date.now() - watchStarted) / 1000));
+  const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, sec = String(s % 60).padStart(2, "0");
+  pill.textContent = "Watching " + (h ? `${h}:${String(m).padStart(2, "0")}:${sec}` : `${m}:${sec}`);
+}
+
+// ----- the TV's corners -----
+
+async function openCorners() {
+  const out = $("cornersStatus");
+  out.className = "status wait";
+  out.textContent = "Getting the webcam's picture…";
+  try {
+    const response = await call("preview", { method: "POST" });
+    if (!(response.headers.get("Content-Type") || "").startsWith("image/")) {
+      const data = await response.json().catch(() => ({}));
+      out.className = "status bad";
+      out.textContent = data.message || `No picture (HTTP ${response.status}).`;
+      return;
+    }
+    const img = $("cornerImg");
+    if (img.src.startsWith("blob:")) URL.revokeObjectURL(img.src);
+    img.src = URL.createObjectURL(await response.blob());
+  } catch {
+    out.className = "status bad";
+    out.textContent = "Couldn't reach Lola's add-on.";
+    return;
+  }
+  corners = ((status && status.watch && status.watch.corners) || FALLBACK_CORNERS).map(c => c.slice());
+  $("cornerBox").hidden = false;
+  $("cutImg").hidden = true;
+  out.className = "status";
+  out.textContent = "Only you see this.";
+  drawCorners();
+}
+
+function drawCorners() {
+  if (!corners) return;
+  document.querySelectorAll(".handle").forEach(handle => {
+    const [x, y] = corners[Number(handle.dataset.i)];
+    handle.style.left = `${x * 100}%`;
+    handle.style.top = `${y * 100}%`;
+  });
+  $("cornerPoly").setAttribute("points", corners.map(([x, y]) => `${x},${y}`).join(" "));
+}
+
+// Top left, top right, bottom right, bottom left, however the dots were dragged.
+function inOrder(points) {
+  const byY = points.slice().sort((a, b) => a[1] - b[1]);
+  const [tl, tr] = byY.slice(0, 2).sort((a, b) => a[0] - b[0]);
+  const [bl, br] = byY.slice(2).sort((a, b) => a[0] - b[0]);
+  return [tl, tr, br, bl];
+}
+
+document.querySelectorAll(".handle").forEach(handle => {
+  handle.addEventListener("pointerdown", event => {
+    handle.setPointerCapture(event.pointerId);
+    event.preventDefault();
+  });
+  handle.addEventListener("pointermove", event => {
+    if (!handle.hasPointerCapture(event.pointerId) || !corners) return;
+    const box = $("cornerView").getBoundingClientRect();
+    const x = Math.min(1, Math.max(0, (event.clientX - box.left) / box.width));
+    const y = Math.min(1, Math.max(0, (event.clientY - box.top) / box.height));
+    corners[Number(handle.dataset.i)] = [Number(x.toFixed(4)), Number(y.toFixed(4))];
+    drawCorners();
+  });
+});
+
+async function saveCorners() {
+  if (!corners) return;
+  corners = inOrder(corners);
+  drawCorners();
+  if (await watchSettings({ corners })) {
+    $("cornersStatus").className = "status ok";
+    $("cornersStatus").textContent = "Saved. While you watch, she gets just this part of the picture.";
+  }
+}
+
+async function checkCut() {
+  if (!corners) return;
+  const out = $("cornersStatus"), img = $("cutImg");
+  out.className = "status wait";
+  out.textContent = "Cutting it out…";
+  try {
+    const response = await call("watch/cut", json({ corners: inOrder(corners) }));
+    if ((response.headers.get("Content-Type") || "").startsWith("image/")) {
+      if (img.src.startsWith("blob:")) URL.revokeObjectURL(img.src);
+      img.src = URL.createObjectURL(await response.blob());
+      img.hidden = false;
+      out.className = "status";
+      out.textContent = "This is what she'd get (not saved yet). Only you see it.";
+    } else {
+      const data = await response.json().catch(() => ({}));
+      out.className = "status bad";
+      out.textContent = data.message || `No picture (HTTP ${response.status}).`;
+    }
+  } catch {
+    out.className = "status bad";
+    out.textContent = "Couldn't reach Lola's add-on.";
+  }
+}
+
+async function wholePicture() {
+  if (await watchSettings({ whole: true })) {
+    corners = FALLBACK_CORNERS.map(c => c.slice());
+    $("cornerBox").hidden = true;
+    $("cornersStatus").className = "status ok";
+    $("cornersStatus").textContent = "She gets the whole webcam picture.";
+  }
+}
+
 // ---------- showing what's going on ----------
 
 function showStatus(message) {
@@ -404,6 +654,7 @@ function showStatus(message) {
     ? `${source} Her switch for it (${cam.switch}) doesn't exist in Home Assistant yet.`
     : cam.allowed === "unknown" ? `${source} Couldn't read her switch (${cam.switch}).` : source;
   showSeen(message.seen || {});
+  showWatch(message.watch);
 }
 
 function showPhone() {
@@ -470,6 +721,18 @@ for (const id of ["takePhoto", "pickPhoto"]) {
 }
 $("webcamSwitch").onchange = event => setWebcam(event.target.checked);
 $("previewBtn").onclick = preview;
+$("watchBtn").onclick = () => setWatching(!(status && status.watch && status.watch.on));
+$("watchChatty").onchange = event => watchSettings({ chattiness: event.target.value });
+$("watchWhere").onchange = () => {
+  if (status && status.watch && status.watch.on) setWatching(true);   // (switches where she watches)
+  else { wherePicked = true; showWatch({ ...(status && status.watch || {}), where: $("watchWhere").value }); }
+};
+$("watchTitle").onchange = () => { if (status && status.watch && status.watch.on) setWatching(true); };
+$("cornersBtn").onclick = openCorners;
+$("saveCorners").onclick = saveCorners;
+$("checkCut").onclick = checkCut;
+$("wholePicture").onclick = wholePicture;
+setInterval(() => showWatchClock(), 1000);
 
 // The phone stops the camera in the background anyway: say so, and start again on return.
 document.addEventListener("visibilitychange", () => {
