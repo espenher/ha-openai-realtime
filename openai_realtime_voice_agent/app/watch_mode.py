@@ -24,6 +24,11 @@ How it goes
 It stops when he says so, when the webcam switch goes off (TV), when LolaPC stops sending
 (NO_PC_S), or after MAX_S.
 
+A stop can be a break (a dog walk): starting again within RESUME_S carries on with the same
+film, its notes and its clock (the break not counted), unless he gives a different title or
+picks "New film" on the camera page (forget). During the first WATCH_IDLE_S of a break her
+conversation stays open too, so she still has what she said.
+
 Settings kept in /data/watch.json: where (tv/pc), the TV's corners, how chatty she is.
 """
 
@@ -55,7 +60,8 @@ PICTURE_WIDTH = 640            # (16:9 from the TV: 640x360, about 300 tokens)
 NO_PC_S = 90                   # nothing from LolaPC for this long: watching is over
 MIND_S = 10                    # how often that (and the webcam switch, every third time) is checked
 MAX_S = 4 * 3600               # nobody watches for longer than this
-WATCH_IDLE_S = 1800            # her conversation stays open this long between turns while watching
+RESUME_S = 3 * 3600            # starting again within this long after a stop carries on with the film
+WATCH_IDLE_S = 1800            # her conversation stays open this long between turns while watching (and on a break)
 FIRST_REMARK_S = 120           # no remarks in the first two minutes (titles, settling in)
 NOTES_PER_LOOK = 10            # recent notes the watcher gets with each picture
 NEWEST_PICTURES = 2            # pictures that come with her turn
@@ -89,11 +95,14 @@ NOTE_SCHEMA = {
     "additionalProperties": False,
 }
 
-# Her turn to remark (the notes and pictures come with it: for_turn).
-REMARK = ("(Not said by the user. You're watching with Espen, and something just happened that may be "
-          "worth a remark: {why}. If you have something to say about it, say it in a sentence or two, "
-          "as the film keeps playing. Don't mention anything that hasn't happened yet in the film. "
-          "If there's nothing worth saying, reply only [quiet].)")
+# Her turn to remark (the notes and pictures come with it: for_turn). He sees the same screen,
+# so a description of it is no use to him: this asks for a reaction instead. (How she reacts,
+# her taste and humour, is up to her own prompt.)
+REMARK = ("(Not said by the user. You're watching with Espen, and something just happened: {why}. "
+          "He sees the same screen, so don't describe what's on it. If it gives you a reaction, say it "
+          "in a sentence or two while the film plays on: what you think or feel about it, a guess about "
+          "what's coming, a take on a character, a joke. If you know the film, never give away anything "
+          "that hasn't happened yet. If you have no reaction, reply only [quiet].)")
 
 
 @dataclass
@@ -122,6 +131,8 @@ class WatchMode:
         self.pictures = 0
         self.remarks = 0
         self.dark = False           # LolaPC says the picture is black (TV off?)
+        self._paused_at = 0.0       # when it was stopped, if it can be carried on (time.monotonic(), 0: no)
+        self._watched_s = 0.0       # ...and how far into watching that was
         self._heard_pc = 0.0
         self._newest: deque[tuple[float, bytes]] = deque(maxlen=NEWEST_PICTURES)
         self._told = 0              # notes her conversation has had
@@ -172,10 +183,12 @@ class WatchMode:
     # ---------- starting and stopping ----------
 
     async def start(self, where: str | None = None, title: str | None = None) -> tuple[bool, str]:
-        """Start watching, or change the title or place while watching. Returns (ok, what to say)."""
+        """Start watching (or carry on after a break), or change the title or place while
+        watching. Returns (ok, what to say)."""
         where = where if where in PLACES else self.settings["where"]
-        if title is not None:
-            self.title = title.strip()[:120]
+        title = title.strip()[:120] if title is not None else None
+        if self.on and title is not None:
+            self.title = title
         if self.on and where == self.where:
             await self._changed()
             return True, f"Watching {self._what()}."
@@ -198,28 +211,53 @@ class WatchMode:
             return False, str(reply["error"])[:300]
         if reply.get("what") != "watch":
             return False, "LolaPC on Espen's PC is an older version that can't watch. Restart it (Start Lola PC.bat)."
-        fresh = not self.on
+        starting = not self.on
+        resume = starting and self._resumes(title)
         self.on, self.where = True, where
         self.settings["where"] = where
         self._save()
         self._heard_pc = time.monotonic()
-        if fresh:
-            self.started = time.monotonic()
-            self.notes, self.pictures, self.remarks, self.dark = [], 0, 0, False
+        if starting:
+            if resume:   # after a break: same notes and counts, the clock goes on from where it stopped
+                self.title = title or self.title
+                self.started = time.monotonic() - self._watched_s
+            else:
+                self.title = title or ""
+                self.started = time.monotonic()
+                self.notes, self.pictures, self.remarks = [], 0, 0
+                self._told, self._shown_at = 0, -1.0
+                self._used = {"looks": 0, "input": 0, "output": 0}
+            self.dark, self._paused_at = False, 0.0
             self._newest.clear()
-            self._told, self._shown_at = 0, -1.0
             self._asked_at, self._wait_s = time.monotonic(), FIRST_REMARK_S
-            self._used = {"looks": 0, "input": 0, "output": 0}
             self._minder = asyncio.create_task(self._mind())
-        logger.info(f"🎬 watching {'the TV' if where == 'tv' else 'his PC screen'}"
-                    + (" (with a title)" if self.title else "") + f", {self.settings['chattiness']}")
+        logger.info(f"🎬 {'carrying on' if resume else 'watching'} {'the TV' if where == 'tv' else 'his PC screen'}"
+                    + (" (with a title)" if self.title else "") + f", {self.settings['chattiness']}"
+                    + (f", {clock(self._watched_s)} in, {len(self.notes)} notes kept" if resume else ""))
         await self._changed()
+        if resume:
+            return True, (f"Carrying on with {self._what()}, {clock(self._watched_s)} in. The notes from "
+                          "before the break are kept.")
         return True, f"Watching {self._what()}. Pictures come every so often, with notes on what's been on screen."
 
-    async def stop(self, why: str) -> None:
+    def _resumes(self, title: str | None) -> bool:
+        """Starting again soon after a stop carries on with that film, unless it's another one."""
+        if not self._paused_at or time.monotonic() - self._paused_at > RESUME_S:
+            return False
+        return not title or not self.title or title.casefold() == self.title.casefold()
+
+    async def forget(self) -> None:
+        """Espen wants a new film next time, not the one he stopped (the camera page's "New film")."""
+        if not self.on:
+            self._paused_at, self.title = 0.0, ""
+            await self._changed()
+
+    async def stop(self, why: str, can_resume: bool = True) -> None:
         if not self.on:
             return
         self.on = False
+        self._watched_s = time.monotonic() - self.started
+        self._paused_at = time.monotonic() if can_resume else 0.0
         for task in (self._minder, self._looking):
             if task is not None and task is not asyncio.current_task():
                 task.cancel()
@@ -227,7 +265,7 @@ class WatchMode:
         if PC_LINK.connected:
             asyncio.create_task(PC_LINK.ask({"what": "watch", "on": False}, 5))
         u = self._used
-        logger.info(f"🎬 stopped watching ({why}) after {clock(time.monotonic() - self.started)}: "
+        logger.info(f"🎬 stopped watching ({why}) after {clock(self._watched_s)}: "
                     f"{self.pictures} pictures, {u['looks']} looked at (input {u['input']}, output {u['output']} "
                     f"tokens), {self.remarks} remark(s)")
         await self._changed()
@@ -251,7 +289,7 @@ class WatchMode:
             if time.monotonic() - self._heard_pc > NO_PC_S:
                 await self.stop("LolaPC stopped sending pictures")
             elif time.monotonic() - self.started > MAX_S:
-                await self.stop("it's been four hours")
+                await self.stop("it's been four hours", can_resume=False)
             elif self.where == "tv" and checks % 3 == 0:
                 from app.cameras import CAMERAS
                 if await CAMERAS._switch_state() == "off":
@@ -435,15 +473,25 @@ class WatchMode:
         """Her conversation started over: she gets all the notes again."""
         self._told, self._shown_at = 0, -1.0
 
+    def conversation_idle_s(self) -> float | None:
+        """How long her conversation stays open between turns while watching, and early in a
+        break (claude_brain.py). None: the usual."""
+        if self.on or (self._paused_at and time.monotonic() - self._paused_at < WATCH_IDLE_S):
+            return WATCH_IDLE_S
+        return None
+
     # ---------- the camera page ----------
 
     def status(self) -> dict:
+        paused = not self.on and self._resumes(None)
         return {
             "on": self.on, "where": self.where if self.on else self.settings["where"], "title": self.title,
             "chattiness": self.settings["chattiness"], "corners": self.settings["corners"],
             "seconds": int(time.monotonic() - self.started) if self.on else 0,
             "pictures": self.pictures, "remarks": self.remarks, "dark": self.dark,
             "last_note": self.notes[-1].seen if self.notes else "",
+            # stopped a while ago and can be carried on: how far in, and the title
+            "paused": {"seconds": int(self._watched_s), "title": self.title} if paused else None,
         }
 
     def newest_picture(self) -> bytes | None:

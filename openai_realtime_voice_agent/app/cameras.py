@@ -228,14 +228,18 @@ class Cameras:
         return web.Response(body=frames[0], content_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
     async def _watch_route(self, request: web.Request) -> web.Response:
-        """POST /watch {on, where, title}: Espen starts or stops watching together."""
+        """POST /watch {on, where, title} | {forget}: Espen starts or stops watching together, or
+        forgets the film he stopped (the next start is a new film)."""
         data = await request.json()
-        if data.get("on"):
+        if data.get("forget"):
+            await WATCH.forget()
+            ok, message = True, "The next start is a new film."
+        elif data.get("on"):
             where = data.get("where") if data.get("where") in PLACES else None
             ok, message = await WATCH.start(where, str(data.get("title") or ""))
         else:
             await WATCH.stop("Espen stopped it on the camera page")
-            ok, message = True, "Stopped."
+            ok, message = True, "Stopped. Starting again within three hours carries on from here."
         return web.json_response({"ok": ok, "message": message, **await self.status()})
 
     async def _watch_settings_route(self, request: web.Request) -> web.Response:

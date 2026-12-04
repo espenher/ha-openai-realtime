@@ -64,7 +64,7 @@ from app.cameras import CAMERA_NAMES, CAMERAS
 from app.ha_agent import HA_API, HAConversationAgent, _headers
 from app.pc_link import PC_LINK, WHAT as LOOK_KINDS
 from app.persona import CONFIG as PERSONA
-from app.watch_mode import WATCH, WATCH_IDLE_S
+from app.watch_mode import WATCH
 
 logger = logging.getLogger(__name__)
 
@@ -138,7 +138,8 @@ WATCH_TOOL = {
         "may get a turn to comment at good moments. where: 'tv' for the TV (the room webcam "
         "pointed at it) or 'pc' for his PC screen; leave it out to use the last place. title: "
         "the film's or show's name, if you know it (also to set it while watching). Use 'stop' "
-        "when you're done watching."),
+        "when you're done watching or taking a break. Starting again within a few hours carries "
+        "on with the same film and its notes, unless you give a different title."),
     "input_schema": {
         "type": "object",
         "properties": {
@@ -526,8 +527,8 @@ class ClaudeBrain(HAConversationAgent):
         return said if ok else f"Couldn't start watching: {said}"
 
     def _idle_s(self) -> float:
-        """While they watch a film, her conversation stays open between remarks."""
-        return WATCH_IDLE_S if WATCH.on else super()._idle_s()
+        """While they watch a film (and early in a break), her conversation stays open between remarks."""
+        return WATCH.conversation_idle_s() or super()._idle_s()
 
     def _forget_old_pictures(self) -> None:
         kept = []

@@ -140,7 +140,9 @@
       <label class="wide">What you're watching (optional)<input type="text" id="watchTitle" maxlength="120"
         placeholder="e.g. Alien (1979)" enterkeyhint="done" autocomplete="off"></label>
     </div>
-    <div class="row"><button class="primary" id="watchBtn">Start watching</button></div>
+    <div class="row"><button class="primary" id="watchBtn">Start watching</button>
+      <button id="watchNew" hidden>New film instead</button></div>
+    <p class="hint" id="watchPaused" hidden></p>
     <p class="hint" id="watchHint"></p>
     <p class="status" id="watchStatus" role="status"></p>
     <div id="watchNow" hidden>
@@ -476,6 +478,21 @@ async function setWatching(on) {
   button.disabled = false;
 }
 
+async function forgetFilm() {   // "New film instead": the next start doesn't carry on the stopped one
+  try {
+    const response = await call("watch", json({ forget: true }));
+    const data = await response.json();
+    $("watchTitle").value = "";
+    if (data.type === "status") showStatus(data);
+    $("watchStatus").className = "status ok";
+    $("watchStatus").textContent = data.message || "";
+    $("watchTitle").focus();
+  } catch {
+    $("watchStatus").className = "status bad";
+    $("watchStatus").textContent = "Couldn't reach Lola's add-on.";
+  }
+}
+
 async function watchSettings(body) {
   try {
     const response = await call("watch/settings", json(body));
@@ -496,8 +513,15 @@ function showWatch(watch) {
   if (on || !wherePicked) $("watchWhere").value = watch.where;
   if (on) wherePicked = false;
   if (document.activeElement !== $("watchChatty")) $("watchChatty").value = watch.chattiness;
+  const paused = !on && watch.paused;   // stopped a while ago: starting again carries on with it
   if (on && document.activeElement !== $("watchTitle") && watch.title) $("watchTitle").value = watch.title;
-  $("watchBtn").textContent = on ? "Stop watching" : "Start watching";
+  if (paused && document.activeElement !== $("watchTitle") && !$("watchTitle").value) $("watchTitle").value = paused.title;
+  $("watchBtn").textContent = on ? "Stop watching" : paused ? "Carry on watching" : "Start watching";
+  $("watchNew").hidden = !paused;
+  $("watchPaused").hidden = !paused;
+  if (paused) $("watchPaused").textContent = `Stopped ${clockText(paused.seconds)} into ` +
+    (paused.title ? `"${paused.title}"` : "the film") + ". Carrying on keeps her notes from before the break; " +
+    "a different title starts a new film.";
   $("watchBtn").classList.toggle("primary", !on);
   pill.className = "pill" + (on ? " on" : "");
   showWatchClock(watch);
@@ -523,12 +547,15 @@ function showWatch(watch) {
     : "She gets the whole webcam picture now. Set the TV's corners so she gets just the TV.";
 }
 
+function clockText(s) {
+  const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, sec = String(s % 60).padStart(2, "0");
+  return h ? `${h}:${String(m).padStart(2, "0")}:${sec}` : `${m}:${sec}`;
+}
+
 function showWatchClock(watch = status && status.watch) {
   const pill = $("watchState");
-  if (!watch || !watch.on) { pill.textContent = "Off"; return; }
-  const s = Math.max(0, Math.round((Date.now() - watchStarted) / 1000));
-  const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, sec = String(s % 60).padStart(2, "0");
-  pill.textContent = "Watching " + (h ? `${h}:${String(m).padStart(2, "0")}:${sec}` : `${m}:${sec}`);
+  if (!watch || !watch.on) { pill.textContent = watch && watch.paused ? "Paused" : "Off"; return; }
+  pill.textContent = "Watching " + clockText(Math.max(0, Math.round((Date.now() - watchStarted) / 1000)));
 }
 
 // ----- the TV's corners -----
@@ -722,6 +749,7 @@ for (const id of ["takePhoto", "pickPhoto"]) {
 $("webcamSwitch").onchange = event => setWebcam(event.target.checked);
 $("previewBtn").onclick = preview;
 $("watchBtn").onclick = () => setWatching(!(status && status.watch && status.watch.on));
+$("watchNew").onclick = forgetFilm;
 $("watchChatty").onchange = event => watchSettings({ chattiness: event.target.value });
 $("watchWhere").onchange = () => {
   if (status && status.watch && status.watch.on) setWatching(true);   // (switches where she watches)
