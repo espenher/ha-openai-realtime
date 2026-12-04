@@ -132,7 +132,6 @@ let facing = "environment"; // back camera first
 let wakeLock = null;
 let status = null;          // the last status from the add-on
 let mineLive = false;       // the add-on knows this page's live view is on
-let failures = 0;           // websocket tries in a row that didn't connect
 let renewing = null;        // a session renewal under way
 
 // ---------- Home Assistant's door to this page ----------
@@ -180,13 +179,16 @@ function connect() {
   const address = new URL("ws", base);
   address.protocol = address.protocol === "https:" ? "wss:" : "ws:";
   ws = new WebSocket(address);
-  ws.onopen = () => {
-    failures = 0;
-    $("offline").hidden = true;
-    $("offline").textContent = "Not connected to Lola's add-on. Trying again…";
-    if (stream) send({ type: "live", on: true });
-  };
+  let heard = false;
+  // Not onopen: Home Assistant's proxy accepts the socket before it asks the add-on, and drops it a
+  // moment later when the session is refused. The add-on's first status says it's really through.
   ws.onmessage = event => {
+    if (!heard) {
+      heard = true;
+      $("offline").hidden = true;
+      $("offline").textContent = "Not connected to Lola's add-on. Trying again…";
+      if (stream) send({ type: "live", on: true });
+    }
     let message;
     try { message = JSON.parse(event.data); } catch { return; }
     if (message.type === "status") showStatus(message);
@@ -196,9 +198,8 @@ function connect() {
   ws.onclose = async () => {
     $("offline").hidden = false;
     mineLive = false;
-    failures += 1;
     // A socket can't say why it was refused, so ask once over plain HTTP.
-    if (failures >= 2 && !document.hidden) {
+    if (!document.hidden) {
       try {
         if (refused(await fetch(new URL("status", base), { cache: "no-store" }))) {
           $("offline").textContent = "Home Assistant's login for this page ran out. Renewing it…";
