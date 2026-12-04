@@ -132,6 +132,47 @@ let facing = "environment"; // back camera first
 let wakeLock = null;
 let status = null;          // the last status from the add-on
 let mineLive = false;       // the add-on knows this page's live view is on
+let failures = 0;           // websocket tries in a row that didn't connect
+let renewing = null;        // a session renewal under way
+
+// ---------- Home Assistant's door to this page ----------
+// Home Assistant lets this page through with a session cookie (ingress_session) that its own page
+// keeps fresh. In the phone app that can run out while the app sleeps: the Supervisor then says
+// "No valid ingress session" and refuses everything (HTTP 401), and the page would retry forever.
+// So the page gets a new session itself, the same way Home Assistant's page does.
+
+function refused(response) { return response.status === 401 || response.status === 403; }
+
+function renewSession() {
+  if (!renewing) renewing = (async () => {
+    try {
+      const hass = parent.document.querySelector("home-assistant").hass;
+      const reply = await Promise.race([
+        hass.callWS({ type: "supervisor/api", endpoint: "/ingress/session", method: "post" }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("timed out")), 10000)),
+      ]);
+      document.cookie = `ingress_session=${reply.session};path=/api/hassio_ingress/;SameSite=Strict` +
+                        (location.protocol === "https:" ? ";Secure" : "");
+      return true;
+    } catch {
+      // Last resort: reload Home Assistant itself, which opens the page with a new session.
+      // At most once every 2 minutes, so it can never loop.
+      try {
+        const last = Number(sessionStorage.getItem("lolaCameraReload")) || 0;
+        if (Date.now() - last > 120000) { sessionStorage.setItem("lolaCameraReload", String(Date.now())); top.location.reload(); }
+      } catch { /* nothing more to try */ }
+      return false;
+    }
+  })().finally(() => { renewing = null; });
+  return renewing;
+}
+
+// fetch() for the add-on: if Home Assistant refuses the session, renew it and try once more.
+async function call(path, options = {}) {
+  let response = await fetch(new URL(path, base), options);
+  if (refused(response) && await renewSession()) response = await fetch(new URL(path, base), options);
+  return response;
+}
 
 // ---------- the add-on ----------
 
@@ -140,7 +181,9 @@ function connect() {
   address.protocol = address.protocol === "https:" ? "wss:" : "ws:";
   ws = new WebSocket(address);
   ws.onopen = () => {
+    failures = 0;
     $("offline").hidden = true;
+    $("offline").textContent = "Not connected to Lola's add-on. Trying again…";
     if (stream) send({ type: "live", on: true });
   };
   ws.onmessage = event => {
@@ -150,9 +193,19 @@ function connect() {
     else if (message.type === "snap") snap(message.id);
     else if (message.type === "looked") looked(message);
   };
-  ws.onclose = () => {
+  ws.onclose = async () => {
     $("offline").hidden = false;
     mineLive = false;
+    failures += 1;
+    // A socket can't say why it was refused, so ask once over plain HTTP.
+    if (failures >= 2 && !document.hidden) {
+      try {
+        if (refused(await fetch(new URL("status", base), { cache: "no-store" }))) {
+          $("offline").textContent = "Home Assistant's login for this page ran out. Renewing it…";
+          await renewSession();
+        }
+      } catch { /* the add-on or the network is down: just keep trying */ }
+    }
     setTimeout(connect, 2000);
   };
 }
@@ -166,7 +219,7 @@ function send(message) {
 async function refresh() {
   if (document.hidden) return;
   try {
-    const response = await fetch(new URL("status", base), { cache: "no-store" });
+    const response = await call("status", { cache: "no-store" });
     if (response.ok) showStatus(await response.json());
   } catch { /* the socket says when it's gone */ }
 }
@@ -248,7 +301,7 @@ async function sendPhoto(file) {
   form.append("note", $("note").value.trim());
   out.textContent = "Showing her…";
   try {
-    const response = await fetch(new URL("photo", base), { method: "POST", body: form });
+    const response = await call("photo", { method: "POST", body: form });
     const data = await response.json().catch(() => ({ ok: false, message: `The add-on said HTTP ${response.status}.` }));
     out.className = "status " + (data.ok ? "ok" : "bad");
     out.textContent = data.message || (data.ok ? "Sent." : "That didn't work.");
@@ -299,7 +352,7 @@ async function setWebcam(on) {
   const toggle = $("webcamSwitch");
   toggle.disabled = true;
   try {
-    const response = await fetch(new URL("webcam", base), {
+    const response = await call("webcam", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ on }) });
     const data = await response.json();
     if (data.type === "status") showStatus(data);
@@ -315,7 +368,7 @@ async function preview() {
   out.className = "status wait";
   out.textContent = "Waking the webcam…";
   try {
-    const response = await fetch(new URL("preview", base), { method: "POST" });
+    const response = await call("preview", { method: "POST" });
     if ((response.headers.get("Content-Type") || "").startsWith("image/")) {
       if (img.src.startsWith("blob:")) URL.revokeObjectURL(img.src);
       img.src = URL.createObjectURL(await response.blob());
