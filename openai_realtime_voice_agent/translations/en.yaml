@@ -266,6 +266,17 @@ configuration:
     description: >-
       input_boolean that turns the direct brain on, checked each turn.
       Empty = input_boolean.lola_direct_brain.
+  lola_brain_model:
+    name: "👥 Persona · Direct brain: model"
+    description: >-
+      The Claude model the direct brain uses, e.g. claude-sonnet-5-5 or
+      claude-opus-5-5. Her Home Assistant agent (the fallback) keeps its own
+      model. Empty = the same model as her agent.
+  lola_brain_effort:
+    name: "👥 Persona · Direct brain: thinking effort"
+    description: >-
+      How much the direct brain thinks before answering: more is slower and
+      costs more. agent or empty = her agent's setting.
   lola_webcam_entity:
     name: "👥 Persona · Camera: room webcam entity"
     description: >-

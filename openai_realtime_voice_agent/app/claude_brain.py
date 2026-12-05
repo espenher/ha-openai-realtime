@@ -13,7 +13,10 @@ _send(), the part that gets an answer, differs.
 Where things come from, read again whenever a conversation starts:
   - her prompt and model settings: her Home Assistant agent's own settings, read from
     Home Assistant's config folder (mapped read-only), so editing them in Home Assistant
-    changes both brains. The prompt is never logged, only its length.
+    changes both brains. The prompt is never logged, only its length. Two add-on options
+    can give this brain its own model and thinking effort (lola_brain_model,
+    lola_brain_effort), so it can run a newer model while her agent, the fallback, stays
+    on one Home Assistant's code knows.
   - her Home Assistant tools and their instructions: Home Assistant's MCP server, for the
     same LLM API(s) her agent uses (/api/mcp/<api>).
   - the API key: the add-on option lola_brain_api_key.
@@ -22,9 +25,12 @@ Used only while its switch (lola_brain_switch, default input_boolean.lola_direct
 is on. If it fails before she has used a Home Assistant tool, her agent answers that
 turn instead (Brains, below). Switched off, everything works exactly as before.
 
-Pictures stay in her conversation for PICTURE_TURNS of her turns, then make way for a
-note that she saw something there (each later turn sends the whole conversation again,
-pictures included).
+Pictures stay in her conversation for at least PICTURE_TURNS of her turns, then make way
+for a note that she saw something there (each later turn sends the whole conversation
+again, pictures included). Taking a picture out changes an earlier part of the
+conversation, so old pictures go all together, every PICTURE_BATCH turns at most: after
+such a change the prompt cache can't be reused from that point on, and the thinking she
+did after it no longer fits (newer models refuse it), so that thinking is removed too.
 
 She looks through cameras too (look_through_camera: Espen's phone, the room webcam; see
 cameras.py), and a photo he sends her from his phone comes with the turn itself
@@ -74,8 +80,13 @@ SWITCH = os.environ.get("LOLA_BRAIN_SWITCH") or "input_boolean.lola_direct_brain
 API_KEY_ENV = "LOLA_BRAIN_API_KEY"
 BASE_URL_ENV = "LOLA_BRAIN_BASE_URL"   # only for tests against a stand-in API
 
+MODEL_ENV = "LOLA_BRAIN_MODEL"     # add-on option lola_brain_model: this brain's model, if not her agent's
+EFFORT_ENV = "LOLA_BRAIN_EFFORT"   # add-on option lola_brain_effort: its thinking effort, if not her agent's
+BINDING_BETA = "thinking-binding-controls-2026-08-01"   # (thinking.block_binding)
+
 MAX_ROUNDS = 10          # model calls in one turn, tool use in between (as Home Assistant's agent)
-PICTURE_TURNS = 3        # her turns a look's pictures stay in the conversation
+PICTURE_TURNS = 3        # her turns a look's pictures stay in the conversation at least ...
+PICTURE_BATCH = 6        # ... before old ones go, all together, once the oldest has stayed this many more
 REQUEST_TIMEOUT_S = 30   # an answer later than this is no use to a voice; her agent takes over
 USER_NAME = "Supervisor"   # who Home Assistant sees asking (the add-on's token), for {{ user_name }}
 
@@ -170,6 +181,17 @@ class AgentSettings:
     @property
     def model(self) -> str:
         return str(self.options.get("chat_model") or HA_DEFAULTS["chat_model"])
+
+
+def with_brain_options(settings: AgentSettings) -> AgentSettings:
+    """This brain's own model and effort, where the add-on options give them."""
+    model = os.environ.get(MODEL_ENV, "").strip()
+    effort = os.environ.get(EFFORT_ENV, "").strip().lower()
+    if model:
+        settings.options["chat_model"] = model
+    if effort and effort != "agent":
+        settings.options["thinking_effort"] = effort
+    return settings
 
 
 def _storage(name: str) -> dict:
@@ -340,6 +362,26 @@ def _camera_caption(look: dict) -> str:
     return "Through Espen's phone camera, just now."
 
 
+def _block_type(block: Any) -> str | None:
+    return block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
+
+
+def _holds(message: dict, lists: list[list]) -> bool:
+    """Whether one of these block lists is this message's content, or a tool result's in it."""
+    content = message.get("content")
+    if not isinstance(content, list):
+        return False
+    return any(content is b for b in lists) or any(
+        isinstance(blk, dict) and any(blk.get("content") is b for b in lists) for blk in content)
+
+
+def _thinking_text(args: dict) -> str:
+    thinking = args.get("thinking") or {}
+    effort = (args.get("output_config") or {}).get("effort")
+    return " ".join(filter(None, ["thinking", thinking.get("type", "default"), effort,
+                                  "(drops stale thinking)" if "block_binding" in thinking else ""]))
+
+
 def _image(jpeg: bytes) -> dict:
     return {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
                                         "data": base64.b64encode(jpeg).decode("ascii")}}
@@ -357,6 +399,7 @@ class ClaudeBrain(HAConversationAgent):
         self._first_words: float | None = None
         self._client = None
         self._capabilities: dict[str, Any] = {}
+        self._no_binding: set[str] = set()   # models that refused thinking.block_binding
         self._conversation: str | None = None
         self._settings: AgentSettings | None = None
         self._system = ""
@@ -364,6 +407,7 @@ class ClaudeBrain(HAConversationAgent):
         self._history: list[dict] = []
         self._pictures: list[tuple[int, list[dict]]] = []   # (her turn, the tool result's blocks)
         self._turns = 0
+        self._tools_key: str | None = None   # her tools as last sent in this conversation
 
     # ----- one turn -----
 
@@ -373,7 +417,7 @@ class ClaudeBrain(HAConversationAgent):
         mark, pictures_mark = len(self._history), len(self._pictures)
         t0 = time.monotonic()
         try:
-            settings = (await asyncio.to_thread(read_agent_settings, PERSONA.second_agent)
+            settings = (with_brain_options(await asyncio.to_thread(read_agent_settings, PERSONA.second_agent))
                         if conversation is None or conversation != self._conversation else self._settings)
             async with (HATools(settings.apis) if settings.apis else _NoTools()) as tools:
                 look = tools.drop(LOOK_TOOL_NAME)   # she looks through the add-on instead (sees the pictures)
@@ -421,9 +465,10 @@ class ClaudeBrain(HAConversationAgent):
         self._args = await self._model_args(settings)
         self._settings = settings
         self._conversation = f"direct-{uuid.uuid4().hex[:16]}"
-        self._history, self._pictures, self._turns = [], [], 0
+        self._history, self._pictures, self._turns, self._tools_key = [], [], 0, None
         WATCH.new_conversation()   # (a new conversation hasn't had the film's notes)
-        logger.info(f"🧠✨ direct brain, new conversation: {settings.model}, her prompt {len(prompt)} characters, "
+        logger.info(f"🧠✨ direct brain, new conversation: {settings.model} ({_thinking_text(self._args)}), "
+                    f"her prompt {len(prompt)} characters, "
                     f"tools from {', '.join(settings.apis) or 'nothing'} ({len(tools.schemas)})")
 
     async def _answer(self, tools, schemas: list[dict]) -> tuple[str, dict]:
@@ -449,13 +494,20 @@ class ClaudeBrain(HAConversationAgent):
             self.spoke = True
             await on_text(piece)
         request = {**self._args, "system": self._system}
-        if WATCH.on and "cache_control" in request:   # watching: turns come minutes apart
-            request["cache_control"] = {"type": "ephemeral", "ttl": "1h"}
+        if "cache_control" in request:
+            # Her prompt and tools are cached on their own as well, so a change further on in
+            # the conversation (old pictures taken out) still reuses them. While they watch a
+            # film, turns come minutes apart: an hour then (both alike, as the API wants).
+            cache = {"type": "ephemeral", "ttl": "1h"} if WATCH.on else {"type": "ephemeral"}
+            request["cache_control"] = cache
+            if self._system:
+                request["system"] = [{"type": "text", "text": self._system, "cache_control": dict(cache)}]
         if schemas or self._server_tools():
             request["tools"] = schemas + self._server_tools()
+        self._check_tools(request.get("tools") or [])
         for _ in range(MAX_ROUNDS):
             state["new_round"] = True
-            message = await self._call({**request, "messages": self._history}, say if on_text else None)
+            message = await self._ask_claude(request, say if on_text else None)
             used["rounds"] += 1
             usage = message.usage
             used["input"] += usage.input_tokens or 0
@@ -463,6 +515,15 @@ class ClaudeBrain(HAConversationAgent):
             used["cache_write"] += getattr(usage, "cache_creation_input_tokens", 0) or 0
             used["output"] += usage.output_tokens or 0
             self._history.append({"role": "assistant", "content": message.content})
+            if message.stop_reason == "refusal":   # (newer models decline in more areas)
+                self._history.pop()
+                category = getattr(getattr(message, "stop_details", None), "category", None)
+                logger.warning(f"🧠✨ {request['model']} declined this turn ({category or 'no category given'})")
+                said = "".join(spoken).strip()
+                if not said:
+                    raise RuntimeError(f"Claude declined ({category or 'no category given'})")
+                self._history.append({"role": "assistant", "content": [{"type": "text", "text": said}]})
+                return said, used
             if message.stop_reason == "tool_use":
                 results = [await self._use_tool(block, tools)
                            for block in message.content if block.type == "tool_use"]
@@ -531,13 +592,43 @@ class ClaudeBrain(HAConversationAgent):
         return WATCH.conversation_idle_s() or super()._idle_s()
 
     def _forget_old_pictures(self) -> None:
-        kept = []
-        for turn, blocks in self._pictures:
-            if self._turns - turn >= PICTURE_TURNS:
-                blocks[:] = [b for b in blocks if b.get("type") != "image"] + [{"type": "text", "text": PICTURE_GONE}]
-            else:
-                kept.append((turn, blocks))
-        self._pictures = kept
+        """Old pictures make way for a note, all together, once the oldest has stayed
+        PICTURE_TURNS + PICTURE_BATCH turns (see the module docstring)."""
+        if not self._pictures or self._turns - self._pictures[0][0] < PICTURE_TURNS + PICTURE_BATCH:
+            return
+        old = [blocks for turn, blocks in self._pictures if self._turns - turn >= PICTURE_TURNS]
+        self._pictures = [(turn, blocks) for turn, blocks in self._pictures if self._turns - turn < PICTURE_TURNS]
+        for blocks in old:
+            blocks[:] = [b for b in blocks if b.get("type") != "image"] + [{"type": "text", "text": PICTURE_GONE}]
+        edited = next((i for i, m in enumerate(self._history) if _holds(m, old)), None)
+        if edited is not None:
+            gone = self._drop_thinking(edited)
+            logger.info(f"🧠✨ {len(old)} old picture set(s) left her conversation"
+                        + (f", {gone} thinking block(s) after them too" if gone else ""))
+
+    def _drop_thinking(self, start: int = 0) -> int:
+        """Takes her thinking out of the conversation from history[start] on: each thinking
+        block is tied to everything before it, and that has changed. (Taking out all the
+        blocks from some point on is allowed; one from the middle isn't.) Returns how many."""
+        gone = 0
+        for message in self._history[start:]:
+            if message["role"] != "assistant":
+                continue
+            content = message["content"]
+            kept = [b for b in content if _block_type(b) not in ("thinking", "redacted_thinking")]
+            if len(kept) != len(content):
+                gone += len(content) - len(kept)
+                message["content"] = kept or [{"type": "text", "text": "…"}]
+        return gone
+
+    def _check_tools(self, tools: list[dict]) -> None:
+        """Her tools are part of what her thinking is tied to: if they changed since the last
+        turn (Home Assistant's own tools changed), the thinking so far is taken out."""
+        key = json.dumps(sorted(tools, key=lambda t: str(t.get("name"))), sort_keys=True, default=str)
+        if self._tools_key is not None and key != self._tools_key:
+            gone = self._drop_thinking()
+            logger.info(f"🧠✨ her tools changed mid-conversation" + (f": {gone} thinking block(s) taken out" if gone else ""))
+        self._tools_key = key
 
     # ----- Claude -----
 
@@ -550,6 +641,24 @@ class ClaudeBrain(HAConversationAgent):
             self._client = anthropic.AsyncAnthropic(api_key=key, base_url=os.environ.get(BASE_URL_ENV) or None,
                                                     timeout=REQUEST_TIMEOUT_S, max_retries=1)
         return self._client
+
+    async def _ask_claude(self, request: dict, on_text: Callable[[str], Awaitable[None]] | None):
+        """One call. If the model won't take thinking.block_binding, once more without it
+        (and never again with that model)."""
+        try:
+            return await self._call({**request, "messages": self._history}, on_text)
+        except Exception as e:
+            thinking = request.get("thinking") or {}
+            if (getattr(e, "status_code", None) != 400 or "block_binding" not in thinking
+                    or not re.search(r"block_binding|thinking-binding|prefix_mismatch", str(e))):
+                raise
+            logger.warning(f"🧠✨ {request['model']} won't take block_binding, so asking without it: {e}")
+            self._no_binding.add(request["model"])
+            for args in (request, self._args):
+                if isinstance(args.get("thinking"), dict):
+                    args["thinking"] = {k: v for k, v in args["thinking"].items() if k != "block_binding"}
+                args.pop("extra_headers", None)
+            return await self._call({**request, "messages": self._history}, on_text)
 
     async def _call(self, request: dict, on_text: Callable[[str], Awaitable[None]] | None = None):
         async with self._anthropic().messages.stream(**request) as stream:
@@ -579,8 +688,18 @@ class ClaudeBrain(HAConversationAgent):
             if effort != "none":
                 args["thinking"] = {"type": "adaptive"}
                 args["output_config"] = {"effort": effort}
-            else:
+            elif _supported(caps, "thinking", "types", "disabled"):
                 args["thinking"] = {"type": "disabled"}
+            elif _supported(caps, "thinking", "types", "between_tools"):
+                args["thinking"] = {"type": "between_tools"}   # (Sonnet 5.5's "off")
+            else:   # thinking can't be turned off on this model: as little as it gets
+                args["thinking"] = {"type": "adaptive"}
+                args["output_config"] = {"effort": "low"}
+            if args["thinking"]["type"] == "adaptive" and model not in self._no_binding:
+                # Thinking that no longer fits the conversation (an earlier part changed in a
+                # way not handled here) is dropped instead of failing the request.
+                args["thinking"]["block_binding"] = {"prefix_mismatch_behavior": "drop_block"}
+                args["extra_headers"] = {"anthropic-beta": BINDING_BETA}
         else:
             budget = int(options.get("thinking_budget") or 0)
             if _supported(caps, "thinking", "types", "enabled") and budget >= 1024:
