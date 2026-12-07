@@ -1328,6 +1328,7 @@ class WebSocketHandler:
             phase=lambda: phase_emitter._current,
             send_listening=lambda: _tell_device("listening"),
             send_idle=lambda: _tell_device("idle"),
+            send_replying=lambda: _tell_device("replying"),
             take_turn=_take_active_turn,
             take_back=_take_back_active_turn,
             interrupt=_interrupted_by_him,

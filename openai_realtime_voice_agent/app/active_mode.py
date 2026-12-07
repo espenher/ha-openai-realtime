@@ -15,7 +15,9 @@ While it's on:
   Each answer leaves a log line with numbers on how she sounded in the mic.
 - The mic doesn't go to OpenAI's realtime session. his_speech.py, on this machine, finds
   what Espen says by his voice print, and leaves everybody and everything else out. Only
-  that is transcribed (transcribe.py).
+  that is transcribed (transcribe.py), and a tiny sound that comes back as a whole sentence
+  is dropped (made_up). When it ends while she talks, the mic is closed and its audio
+  dropped until she's done, so none of it reaches the realtime session either.
 - He's done when he's quiet for a moment (his_speech.py), and then a little longer
   (_goes_on): longer still when his words sound unfinished ("... and", a trailing comma),
   so a pause to think doesn't hand her half a thought. If he goes on while she's still
@@ -72,6 +74,14 @@ MAKE_OUT_S = 1.2        # speech that began again gets this much longer to be ma
 INTERRUPT_S = 0.6
 OVER_HER_LIMIT = 0.35   # ... once it has sounded this much like him (a little stricter than usual)
 PLAINLY_HIS = 0.45      # ... and at once, from this (her own voice in the mic scored under 0.2)
+CLOSING_MAX_S = 120     # when she ends it mid-answer, the mic is kept from anyone until she's done, at most this long
+# A sound shorter than NOISE_S that barely sounds like him (voice under NOISE_VOICE) but comes
+# back as NOISE_WORDS or more words was made up: with almost nothing to go on, the transcriber
+# writes a likely sentence from the words it's hinted with ("Turn the lights to sunset."). His
+# real short answers came back as 1-3 words; the four made-up ones (Nov 29 to Dec 5) as 4-6.
+NOISE_S = 0.8
+NOISE_VOICE = 0.35
+NOISE_WORDS = 4
 # Words a sentence doesn't end on, even with a full stop after them ("on", "for" and
 # "that" do: "Turn the lights on.").
 UNFINISHED_WORDS = set("and but or because cause cuz um uh uhm erm the a an my your our their if than".split())
@@ -97,6 +107,11 @@ def sounds_unfinished(text: str) -> bool:
         return True
     words = re.findall(r"[a-z']+", text.lower())
     return bool(words) and words[-1] in UNFINISHED_WORDS
+
+
+def made_up(seconds: float, voice: float, text: str) -> bool:
+    """Did the transcriber make a sentence out of a tiny sound? (See NOISE_S.)"""
+    return seconds < NOISE_S and voice < NOISE_VOICE and len(text.split()) >= NOISE_WORDS
 
 TAG = re.compile(r"\[[^\]\n]{0,300}\]\s*")
 
@@ -148,6 +163,8 @@ class ActiveMode:
         self._woken_at = 0.0
         self._stopped_at = 0.0        # the last stop while listening
         self._looking = False         # the page shows her listening to him
+        self._closing_at = 0.0        # when it ended while she talked: mic audio is dropped until she's done
+        self._send_replying = None
 
     # ---------- setup ----------
 
@@ -173,14 +190,15 @@ class ActiveMode:
                     + (f"{len(voice.known)} voice prints" if voice.known is not None else "no voice print yet"))
 
     def connect(self, *, phase, send_listening, send_idle, take_turn, take_back, interrupt, woken, page,
-                overheard) -> None:
-        """phase(): her current phase. send_listening(), send_idle(): async, to the device.
+                overheard, send_replying=None) -> None:
+        """phase(): her current phase. send_listening(), send_idle(), send_replying(): async, to the device.
         take_turn(text): async, she gets what he said; False if she can't now.
         take_back(): async, drops the answer she's working out; what she'd been asked ("" if
         it was too late). interrupt(): async, she stops talking (he talked over her).
         woken(): async, the wake word was said. page(message): to the avatar pages.
         overheard(text): what he said that she isn't asked about (chat log)."""
         self._phase, self._send_listening, self._send_idle = phase, send_listening, send_idle
+        self._send_replying = send_replying
         self._take_turn, self._take_back, self._interrupt, self._on_woken = take_turn, take_back, interrupt, woken
         self._page, self._log_overheard = page, overheard
         self._talk_over = os.environ.get("ACTIVE_MODE_INTERRUPT", "true").strip().lower() != "false"
@@ -212,6 +230,7 @@ class ActiveMode:
             return
         now = time.monotonic()
         self.on = self._ever_on = True
+        self._closing_at = 0.0
         self._audio, self._utterances = asyncio.Queue(), asyncio.Queue()
         self._audio.put_nowait(None)
         self._deaf = self._phase() == "replying"
@@ -239,6 +258,7 @@ class ActiveMode:
     async def stop(self, why: str) -> None:
         if not self.on:
             return
+        held_open = self._her_talking   # the device was told "listening" while she talks
         self.on, self._why, self._her_talking = False, "", False
         if self._his is not None:
             self._his.scores = None
@@ -248,7 +268,16 @@ class ActiveMode:
                 task.cancel()
         self._page({"type": "active", "value": False})
         logger.info(f"🎧 active mode off ({why})")
-        if self._phase() in (None, "idle"):
+        if held_open and self._phase() == "replying":
+            # Ended mid-answer ([stop listening] comes while she says goodnight): close the
+            # mic, as on any answer. Until she's done, whatever it still hears (her own voice,
+            # a sound) would go to the wake-word session, which took that for him, cut her
+            # off, and had its transcriber make a question of it.
+            self._closing_at = time.monotonic()
+            logger.info("🎧 her mic is closed until she's done")
+            if self._send_replying is not None:
+                await self._send_replying()
+        elif self._phase() in (None, "idle"):
             await self._send_idle()
 
     def tag_action(self, value: str):
@@ -266,6 +295,8 @@ class ActiveMode:
     def device_phase(self, value: str) -> str:
         """Her phase changed; what the device is told."""
         if not self.on:
+            if value in ("idle", "listening"):   # she's done (or was woken): the mic is for the wake word again
+                self._closing_at = 0.0
             return value
         if value == "replying":
             self._handed_over = False
@@ -297,6 +328,9 @@ class ActiveMode:
     def on_audio(self, pcm: bytes) -> bool:
         """Mic audio. True if active mode took it."""
         if not self.on:
+            if self._closing_at and time.monotonic() - self._closing_at < CLOSING_MAX_S:
+                return True   # it ended mid-answer (stop): dropped, it isn't for anyone
+            self._closing_at = 0.0
             return False
         self._mic_at = time.monotonic()
         if not self._deaf:
@@ -306,6 +340,7 @@ class ActiveMode:
     def on_wake(self) -> bool:
         """The wake word was said while active. True if that's dealt with."""
         if not self.on:
+            self._closing_at = 0.0   # (woken while she finishes: what he says next is for the wake-word session)
             return False
         self._woken_at = time.monotonic()
         self._heard_at = self._woken_at
@@ -473,6 +508,10 @@ class ActiveMode:
         started = time.perf_counter()
         text = await transcribe(utterance.audio)
         took = time.perf_counter() - started
+        if made_up(utterance.seconds, utterance.score, text):
+            logger.info(f"🎧 dropped: {len(text.split())} words from {utterance.seconds:.1f}s of sound "
+                        f"(voice {utterance.score:.2f}), made up by the transcriber")
+            text = ""
         if any(c.isalpha() for c in text):
             self._said.append(text)
         if await self._goes_on(utterance, text):
