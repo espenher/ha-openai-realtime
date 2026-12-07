@@ -14,7 +14,6 @@
   - Watch together: she watches a film with you (app/watch_mode.py), from the webcam pointed
     at the TV or from your PC screen. Here you start and stop it, set how chatty she is, and
     drag four dots onto the TV's corners in the webcam picture.
-  - What she saw last.
 -->
 <style>
   :root {
@@ -172,12 +171,6 @@
       </div>
       <p class="status" id="cornersStatus" role="status"></p>
     </div>
-  </section>
-
-  <section class="card">
-    <header><h2>What she saw last</h2><span class="pill" id="seenWhen" hidden></span></header>
-    <p class="hint" id="seenHint">Nothing yet.</p>
-    <img class="shot" id="seenImg" alt="What she saw last" hidden>
   </section>
 </main>
 
@@ -680,7 +673,6 @@ function showStatus(message) {
   $("webcamHint").textContent = cam.allowed === "missing"
     ? `${source} Her switch for it (${cam.switch}) doesn't exist in Home Assistant yet.`
     : cam.allowed === "unknown" ? `${source} Couldn't read her switch (${cam.switch}).` : source;
-  showSeen(message.seen || {});
   showWatch(message.watch);
 }
 
@@ -704,20 +696,6 @@ function showPhone() {
   else { pill.textContent = "Off"; pill.className = "pill"; }
 }
 
-function showSeen(seen) {
-  const newest = Object.entries(seen).sort((a, b) => b[1] - a[1])[0];
-  if (!newest) return;
-  const [camera, at] = newest;
-  const img = $("seenImg");
-  const src = new URL(`seen/${camera}.jpg?at=${at}`, base).toString();
-  if (img.dataset.src !== src) { img.dataset.src = src; img.src = src; img.hidden = false; }
-  const when = new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-  $("seenHint").textContent = `${camera === "webcam" ? "Through the room webcam" : "Through your phone"}, at ${when}.`;
-  const pill = $("seenWhen");
-  pill.hidden = false;
-  pill.textContent = camera === "webcam" ? "Webcam" : "Phone";
-}
-
 function looked(message) {
   if (message.camera === "phone") {
     const pill = $("phoneState");
@@ -725,8 +703,6 @@ function looked(message) {
     pill.className = "pill look";
     setTimeout(showPhone, 2500);
   }
-  showSeen({ ...(status && status.seen || {}), [message.camera]: message.at });
-  if (status) status.seen = { ...(status.seen || {}), [message.camera]: message.at };
 }
 
 // ---------- buttons ----------

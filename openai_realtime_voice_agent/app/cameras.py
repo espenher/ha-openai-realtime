@@ -21,7 +21,8 @@ Webcam (the room webcam)
   there without her seeing.
 
 Every look is saved as the look files her room's screen shows (/media/look_N.jpg), and the
-page shows him what she saw (the last picture per camera, kept in memory only).
+page is told she looked (the phone card says "She's looking"). The page doesn't show what
+she saw, and nothing here keeps it.
 
 Watch together (watch_mode.py): the page starts and stops it, sets how chatty she is and the
 TV's four corners in the webcam picture, and shows the newest picture she got.
@@ -81,7 +82,6 @@ class Cameras:
         self._ids = itertools.count(1)
         self._photo: tuple[float, bytes] | None = None    # (time.time(), jpeg)
         self._photo_seen = False
-        self._seen: dict[str, tuple[float, bytes]] = {}   # camera → (time.time(), what she saw)
         self._allow = INGRESS_FROM | set(filter(None, os.environ.get("CAMERA_ALLOW", "").split(",")))
         # Espen sent a photo: (jpeg, his note) → how showing it to her went ("ok..." if she saw it).
         self.on_photo: Callable[[bytes, str], Awaitable[str]] | None = None
@@ -100,7 +100,6 @@ class Cameras:
         app.router.add_post("/photo", self._photo_route)
         app.router.add_post("/webcam", self._webcam_route)
         app.router.add_post("/preview", self._preview_route)
-        app.router.add_get("/seen/{camera}.jpg", self._seen_route)
         app.router.add_post("/watch", self._watch_route)
         app.router.add_post("/watch/settings", self._watch_settings_route)
         app.router.add_post("/watch/cut", self._watch_cut_route)
@@ -278,12 +277,6 @@ class Cameras:
             raise web.HTTPNotFound()
         return web.Response(body=jpeg, content_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
-    async def _seen_route(self, request: web.Request) -> web.Response:
-        seen = self._seen.get(request.match_info["camera"])
-        if seen is None:
-            raise web.HTTPNotFound()
-        return web.Response(body=seen[1], content_type="image/jpeg", headers={"Cache-Control": "no-store"})
-
     # ---------- what the page is told ----------
 
     async def status(self) -> dict:
@@ -292,7 +285,6 @@ class Cameras:
             "phone": {"live": bool(self._live), "photo_age": self._photo_age()},
             "webcam": {"source": "ha" if WEBCAM_ENTITY else "pc", "entity": WEBCAM_ENTITY,
                        "pc": PC_LINK.connected, "switch": WEBCAM_SWITCH, "allowed": await self._switch_state()},
-            "seen": {camera: int(at * 1000) for camera, (at, _) in self._seen.items()},
             "watch": WATCH.status(),
         }
 
@@ -308,8 +300,7 @@ class Cameras:
                 pass
 
     async def note_seen(self, camera: str, frames: list[bytes]) -> None:
-        """She saw these: her room's screen shows them, and so does the page."""
-        self._seen[camera] = (time.time(), frames[0])
+        """She saw these: her room's screen shows them, and the page is told she looked."""
         try:
             await asyncio.to_thread(save_look_files, frames)
         except OSError as e:
