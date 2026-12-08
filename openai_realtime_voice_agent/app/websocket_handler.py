@@ -1312,6 +1312,20 @@ class WebSocketHandler:
             await phase_emitter.force_idle("he went on talking")
             return said
 
+        # Somebody began talking just as she was about to answer (active mode): her answer
+        # waits before its first word, unless she has begun it. True if it's held.
+        def _hold_active_reply() -> bool:
+            task, reply = _agent_task["t"], _agent_task["reply"]
+            if (agent_replies is None or task is None or task.done() or (reply is not None and reply.started)
+                    or phase_emitter._current == "replying"):
+                return False
+            agent_replies.hold()
+            return True
+
+        def _release_active_reply() -> None:
+            if agent_replies is not None:
+                agent_replies.release()
+
         # He talked over her (active mode): she stops, like when he wakes her mid-reply.
         # What's left of her reply isn't sent; the device plays out its short buffer.
         async def _interrupted_by_him() -> None:
@@ -1335,6 +1349,8 @@ class WebSocketHandler:
             woken=_woken_while_active,
             page=AVATAR.send,
             overheard=_log_overheard,
+            hold_reply=_hold_active_reply,
+            release_reply=_release_active_reply,
         )
 
         if self._serializer is not None:

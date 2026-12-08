@@ -215,12 +215,16 @@ class AgentReplies(FrameProcessor):
 
     stream() gives a StreamedReply instead, for her direct brain, which speaks while it
     writes. Only one reply speaks at a time; cancel_speaking() stops the streamed ones.
+    hold() keeps a reply from beginning until release() (active mode: somebody began
+    talking just as she was about to answer, and it may be him going on).
     """
 
     def __init__(self) -> None:
         super().__init__()
         self._let_realtime_reply = False
         self._speaking = asyncio.Lock()   # one reply at a time (speak() or a StreamedReply)
+        self._go = asyncio.Event()          # cleared: replies wait before their first word (hold)
+        self._go.set()
         self.open_streams: set[StreamedReply] = set()
 
     def let_realtime_reply(self) -> None:
@@ -239,8 +243,15 @@ class AgentReplies(FrameProcessor):
                 self._let_realtime_reply = False
         await self.push_frame(frame, direction)
 
+    def hold(self) -> None:
+        self._go.clear()
+
+    def release(self) -> None:
+        self._go.set()
+
     async def speak(self, text: str) -> None:
         if text:
+            await self._go.wait()
             async with self._speaking:
                 for frame in (LLMFullResponseStartFrame(), LLMTextFrame(text), LLMFullResponseEndFrame()):
                     await self.push_frame(frame, FrameDirection.DOWNSTREAM)
@@ -276,6 +287,7 @@ class StreamedReply:
         if self.ended or not text:
             return
         if not self.started:
+            await self._replies._go.wait()
             await self._replies._speaking.acquire()
             self.started = True
             self._replies.open_streams.add(self)

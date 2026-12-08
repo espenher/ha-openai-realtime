@@ -1,7 +1,8 @@
 """Finds what Espen says in an open mic, and leaves out everybody and everything else.
 
-feed() gets the mic as it comes and returns what it found: "started" when he begins to
-talk, then the whole Utterance when he's done (or Unknown, for speech that isn't his).
+feed() gets the mic as it comes and returns what it found: "speech" when somebody begins
+to talk (not made out yet: it may be him), "started" when he begins to talk, then the whole
+Utterance when he's done (or Unknown, for speech that isn't his).
 Two things make it out as his:
 
 - While there's speech (anyone's), the last VOICE_S of it are compared with his voice
@@ -67,6 +68,7 @@ class HisSpeech:
         self.lenient = False
         self.scores: list | None = None   # when a list, every voice check's score is added to it
         self._resets = 0
+        self.checks = 0                   # how many times a voice was checked (ever)
         self.reset()
 
     def reset(self) -> None:
@@ -91,6 +93,11 @@ class HisSpeech:
     @property
     def talking(self) -> bool:
         return self._begin is not None
+
+    @property
+    def hearing(self) -> bool:
+        """Somebody is talking, or just was, and it hasn't been settled whose voice it is."""
+        return not self._ended
 
     @property
     def heard(self) -> int:
@@ -131,6 +138,7 @@ class HisSpeech:
                 if self._ended or self._now - self._until > PAUSE_S * RATE:   # a new stretch
                     self._from, self._ended, self._closest = self._now - len(piece), False, 0.0
                     self._next_voice = self._from + int(SHORT_S * RATE)
+                    found.append("speech")
             self._until = self._now
         else:
             self._speech = False
@@ -153,12 +161,14 @@ class HisSpeech:
             self.scores.append(score)
         self._closest = max(self._closest, score)
         if score < limit:
+            self.checks += 1
             return
         self._his_until, self._best = end, max(self._best, score)
         if self._begin is None:
             # From where the speech began, unless something else was talking before him.
             self._begin = max(self._from, start - int(BACK_S * RATE))
             found.append("started")
+        self.checks += 1   # (last: whoever sees a new count sees talking already set)
 
     def _pause(self, found: list) -> None:
         """No speech for PAUSE_S (or longer)."""

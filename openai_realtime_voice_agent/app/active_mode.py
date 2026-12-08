@@ -22,6 +22,10 @@ While it's on:
   (_goes_on): longer still when his words sound unfinished ("... and", a trailing comma),
   so a pause to think doesn't hand her half a thought. If he goes on while she's still
   working out her answer, that answer is dropped and she gets all of it (take_back).
+  Making out his voice takes a second of speech, and her answer can be ready sooner. So
+  when anybody starts talking before she has begun, her answer waits (hold_reply) until
+  it's clear whose voice it is: his, and it's dropped as above; anybody else's (or a
+  sound), and she says it at once (_wait_for_him).
 - What he says is for her if he began saying it within ACTIVE_MODE_WINDOW_SECONDS of
   their last exchange, if it has her name in it, if it's a question, or if it's more than
   a few words within FOLLOW_UP_S of her last answer. She gets it like any other turn, with
@@ -70,6 +74,7 @@ FOLLOW_UP_WORDS = 6     # ... from this many words on
 GRACE_S = 0.8
 UNFINISHED_S = 2.0      # ... this long when it sounds unfinished, or was cut off ("other voice", "too long")
 MAKE_OUT_S = 1.2        # speech that began again gets this much longer to be made out as his
+WAIT_FOR_HIM_S = 1.5    # her ready answer waits at most this long while it's made out whether it's him
 # Talking over her: his voice made out this long over hers stops her ...
 INTERRUPT_S = 0.6
 OVER_HER_LIMIT = 0.35   # ... once it has sounded this much like him (a little stricter than usual)
@@ -165,6 +170,8 @@ class ActiveMode:
         self._looking = False         # the page shows her listening to him
         self._closing_at = 0.0        # when it ended while she talked: mic audio is dropped until she's done
         self._send_replying = None
+        self._hold_reply = self._release_reply = None
+        self._holding = False         # her answer waits: somebody began talking (_wait_for_him)
 
     # ---------- setup ----------
 
@@ -190,15 +197,18 @@ class ActiveMode:
                     + (f"{len(voice.known)} voice prints" if voice.known is not None else "no voice print yet"))
 
     def connect(self, *, phase, send_listening, send_idle, take_turn, take_back, interrupt, woken, page,
-                overheard, send_replying=None) -> None:
+                overheard, send_replying=None, hold_reply=None, release_reply=None) -> None:
         """phase(): her current phase. send_listening(), send_idle(), send_replying(): async, to the device.
         take_turn(text): async, she gets what he said; False if she can't now.
         take_back(): async, drops the answer she's working out; what she'd been asked ("" if
         it was too late). interrupt(): async, she stops talking (he talked over her).
         woken(): async, the wake word was said. page(message): to the avatar pages.
-        overheard(text): what he said that she isn't asked about (chat log)."""
+        overheard(text): what he said that she isn't asked about (chat log).
+        hold_reply(): her answer waits before its first word; False if she has begun it (or
+        there's none). release_reply(): it may go on."""
         self._phase, self._send_listening, self._send_idle = phase, send_listening, send_idle
         self._send_replying = send_replying
+        self._hold_reply, self._release_reply = hold_reply, release_reply
         self._take_turn, self._take_back, self._interrupt, self._on_woken = take_turn, take_back, interrupt, woken
         self._page, self._log_overheard = page, overheard
         self._talk_over = os.environ.get("ACTIVE_MODE_INTERRUPT", "true").strip().lower() != "false"
@@ -435,8 +445,13 @@ class ActiveMode:
                 elif isinstance(event, Unknown):
                     if event.score >= CLOSE:
                         logger.info(f"🎧 not Espen's voice, {event.seconds:.1f}s (voice {event.score:.2f})")
+                elif event == "speech":   # somebody began talking (it may be him)
+                    if (self._handed_over and not self._holding and self._hold_reply is not None
+                            and self._hold_reply()):
+                        self._holding = True
+                        asyncio.create_task(self._wait_for_him())
                 else:   # he began talking
-                    if self._handed_over and self._his.talking:   # (still going: not just an "mm")
+                    if self._handed_over and self._his.talking and not self._holding:   # (not just an "mm")
                         asyncio.create_task(self._went_on())
                     if time.monotonic() < self._window_until and self._phase() in (None, "idle"):
                         self._look(True)
@@ -490,6 +505,34 @@ class ActiveMode:
             logger.info("🎧 he went on talking → her answer is dropped, she gets all of it")
             self._said.insert(0, said)
             self._page({"type": "phase", "value": "listening"})
+
+    async def _wait_for_him(self) -> None:
+        """Somebody began talking just as she was about to answer him, and her answer waits.
+        Once it's clear whose voice it is: his, and she gets all of it (_went_on); anybody
+        else's, a sound too short to tell, or nothing made out in WAIT_FOR_HIM_S, and she
+        says her answer at once."""
+        logger.info("🎧 somebody's talking as she's about to answer → her answer waits")
+        checks, until, why = self._his.checks, time.monotonic() + WAIT_FOR_HIM_S, "active mode ended"
+        try:
+            while self.on:
+                checked = self._his.checks > checks   # (read first: see his_speech.py's _compare)
+                if self._his.talking:   # it's him, going on
+                    await self._went_on()
+                    return
+                if checked:
+                    why = "it isn't him going on"
+                    break
+                if not self._his.hearing:
+                    why = "it was too short to tell"
+                    break
+                if time.monotonic() >= until:
+                    why = f"nothing made out in {WAIT_FOR_HIM_S:.1f}s"
+                    break
+                await asyncio.sleep(0.05)
+            logger.info(f"🎧 {why} → she answers")
+        finally:
+            self._holding = False
+            self._release_reply()
 
     async def _answer(self) -> None:
         while True:
