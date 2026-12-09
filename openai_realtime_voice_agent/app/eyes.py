@@ -961,8 +961,10 @@ class Eyes:
         """Turns the camera a little right and back, then a little up and back, and works out
         from how far the picture moved how far a move turns it. Numbers only (no pictures
         leave this). opts: axis (pan|tilt, else both), mode (relative: distance; continuous:
-        speed and seconds), back (false: stay there). Words are ONVIF's own, not pan_sign's:
-        degrees come out negative when the camera has them the other way round."""
+        speed and seconds), wait (seconds of pictures after each move, 1-20), back (false:
+        stay there). Words are ONVIF's own, not pan_sign's: degrees come out negative when
+        the camera has them the other way round. The turn is followed picture by picture
+        (frame-to-frame shifts added up), so big turns and slow motors are measured too."""
         opts = opts or {}
         if self.turning is None or not await self.switch_on(now=True):
             return {"ok": False, "why": "no camera entity, or the switch is off"}
@@ -971,6 +973,7 @@ class Eyes:
         distance = min(1.0, max(0.01, float(opts.get("distance", 0.1))))
         speed = min(1.0, max(0.05, float(opts.get("speed", 0.5))))
         seconds = min(3.0, max(0.1, float(opts.get("seconds", 0.5))))
+        wait = min(20.0, max(1.0, float(opts.get("wait", 8))))
         move = ({"move_mode": "ContinuousMove", "speed": speed, "continuous_duration": seconds} if continuous
                 else {"move_mode": "RelativeMove", "distance": distance, "speed": 1.0})
         async with self._lock:
@@ -980,31 +983,51 @@ class Eyes:
             out: dict = {"ok": True, "move": move, "tune": dict(self.tune)}
             for axis in axes:
                 word, back = ("RIGHT", "LEFT") if axis == "pan" else ("UP", "DOWN")
-                before = await self.feed.next_after(time.monotonic())
-                t0 = time.monotonic()
-                await self.turning._ptz(**move, **{axis: word})
-                await asyncio.sleep(MEASURE_WAIT_S)
-                after = await self.feed.next_after(time.monotonic())
-                if opts.get("back", True) is not False:
-                    await self.turning._ptz(**move, **{axis: back})
-                    await asyncio.sleep(MEASURE_WAIT_S)
-                if before is None or after is None:
+                there = await self._track(axis, move | {axis: word}, wait)
+                if there is None:
                     out[axis] = "no pictures"
                     continue
-                dx, dy, peak = await asyncio.to_thread(shift, before.jpeg, after.jpeg, 320, True)
-                frac = -dx if axis == "pan" else dy
-                fov = self.tune["h_fov"] if axis == "pan" else self.tune["v_fov"]
-                found = {"picture_moved": round(frac, 4), "other_axis": round(dy if axis == "pan" else -dx, 4),
-                         "match": round(peak, 1), "degrees": round(frac * fov, 2), "took_s": round(time.monotonic() - t0, 1)}
                 if continuous:
-                    found["deg_per_s_at_speed"] = round(frac * fov / seconds, 1)
+                    there["deg_per_s_at_speed"] = round(there["degrees"] / seconds, 1)
                 else:
-                    found["per_unit"] = round(frac * fov / distance, 1)
-                out[axis] = found
+                    there["per_unit"] = round(there["degrees"] / distance, 1)
+                if opts.get("back", True) is not False:
+                    home = await self._track(axis, move | {axis: back}, wait)
+                    there["back_degrees"] = home["degrees"] if home else None
+                out[axis] = there
             if self.turning is not None:
                 self.turning.pan = self.turning.tilt = None
             logger.info(f"👁️ measured the camera's turning: {json.dumps({k: v for k, v in out.items() if k != 'tune'})}")
             return out
+
+    async def _track(self, axis: str, move: dict, wait: float) -> dict | None:
+        """Send one move and follow the picture for `wait` seconds: how far it turned (degrees
+        right or up, by the picture), when it began and stopped moving, picture by picture."""
+        fov = self.tune["h_fov"] if axis == "pan" else self.tune["v_fov"]
+        prev = await self.feed.next_after(time.monotonic())
+        if prev is None:
+            return None
+        first, t0 = prev, time.monotonic()
+        await self.turning._ptz(**move)
+        total = other = 0.0
+        series, weakest = [], 99.0
+        while time.monotonic() - t0 < wait:
+            frame = await self.feed.next_after(prev.at)
+            if frame is None:
+                break
+            dx, dy, peak = await asyncio.to_thread(shift, prev.jpeg, frame.jpeg, 320, True)
+            step = (-dx if axis == "pan" else dy) * fov
+            total += step
+            other += (dy if axis == "pan" else -dx)
+            weakest = min(weakest, peak)
+            series.append((round(frame.at - t0, 1), round(total, 1)))
+            prev = frame
+        moving = [t for (t, d), (_, d0) in zip(series, [(0.0, 0.0)] + series) if abs(d - d0) >= 0.4]
+        direct = await asyncio.to_thread(shift, first.jpeg, prev.jpeg, 320, True)
+        return {"degrees": round(total, 1), "other_axis": round(other, 3), "weakest_match": round(weakest, 1),
+                "moving_from_s": moving[0] if moving else None, "still_from_s": moving[-1] if moving else None,
+                "direct_check_deg": round((-direct[0] if axis == "pan" else direct[1]) * fov, 1),
+                "series": series[::2]}
 
     def status(self) -> dict:
         frame = self.feed.latest()
