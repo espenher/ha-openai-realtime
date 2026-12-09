@@ -13,6 +13,10 @@ How she sees
   uses it when Espen asks, or when seeing helps with what he asked.
 - Her pictures have letters along the top and numbers down the side (COLUMNS x ROWS
   squares), so she can point: "zoom C3", "turn H2" (centre that square).
+- When she zooms in on something off the middle, the camera then turns to put it in the
+  middle (in the background: her answer doesn't wait for the motor), as eyes follow what
+  they look at. Squares she names always mean the last whole picture she was given, so
+  they're shifted by however far the camera has turned since (_now_box).
 
 Where the pictures come from
 - The add-on reads the camera's own video over RTSP (option lola_eyes_rtsp, which has the
@@ -93,6 +97,8 @@ SAME = 0.15               # below this, nothing has changed
 BIG = 0.40                # above this, BIG_FRAMES pictures in a row: something happened
 BIG_FRAMES = 3
 NEAR_VIEW_DEG = 12        # this close to a saved view counts as facing it
+CENTRE_OFF = 0.1          # a close look this far off the middle (of the picture's width or height) turns the camera to centre it
+SETTLE_WAIT_S = 10        # her next turn waits at most this long for the camera to finish following a look
 STEP = {"left": 30.0, "right": 30.0, "up": 15.0, "down": 15.0}   # a turn with no number
 
 # This camera's numbers (a Tapo C260; checked against the real one with measure()). Each can
@@ -124,11 +130,12 @@ TOOL = {
     "description": (
         "Your eyes: the camera in Espen's living room. You see the pictures yourself. They have "
         "letters A-H along the top and numbers 1-5 down the side, so you can point at a square "
-        "like C3. do: 'look' (what's in front of you now); 'zoom' with at = a square or a range "
-        "like 'C3' or 'B2-D4' (a sharp close-up from the camera's full picture); 'turn' with to = "
-        "a saved view, 'home', or a direction like 'left 40' or 'up 15' (degrees), or with at = a "
-        "square to centre (the motor can be heard and takes a moment, so zoom instead when the "
-        "thing is already in view); 'look_around' (the whole room in one picture, about 25 "
+        "like C3 (squares mean the last whole picture you were given). do: 'look' (what's in "
+        "front of you now); 'zoom' with at = a square or a range like 'C3' or 'B2-D4' (a sharp "
+        "close-up from the camera's full picture; when it's off the middle, the camera then "
+        "turns to put it in the middle, as eyes follow what they look at); 'turn' with to = a "
+        "saved view, 'home', or a direction like 'left 40' or 'up 15' (degrees), or with at = a "
+        "square to centre (a few seconds, then you get the new view); 'look_around' (the whole room in one picture, about 25 "
         "seconds: to find something out of view); 'save_view' with name (names the way you're "
         "facing, e.g. 'desk', to turn back to later); 'forget_view' with name. In active mode a "
         "small picture of what's in front of you already comes with each turn. Otherwise use "
@@ -303,6 +310,28 @@ def direction(pan: float, tilt: float) -> str:
     if abs(tilt) >= 5:
         side += f", {'up' if tilt > 0 else 'down'} {abs(tilt):.0f}°"
     return side
+
+
+def turned_words(pan: float, tilt: float) -> str:
+    """'left 17°, down 9°': a turn by this much (not a direction)."""
+    parts = [f"{'left' if pan < 0 else 'right'} {abs(pan):.0f}°"] if abs(pan) >= 1 else []
+    if abs(tilt) >= 1:
+        parts.append(f"{'up' if tilt > 0 else 'down'} {abs(tilt):.0f}°")
+    return ", ".join(parts) or "not at all"
+
+
+def limit_note(asked: tuple[float, float], moved: tuple[float, float], why: str = "") -> str:
+    """What stopped a turn short: ' (The camera can't turn any lower.)' and the like."""
+    ends = []
+    if asked[0] - moved[0] < -1:
+        ends.append("further left")
+    elif asked[0] - moved[0] > 1:
+        ends.append("further right")
+    if asked[1] - moved[1] < -1:
+        ends.append("any lower")
+    elif asked[1] - moved[1] > 1:
+        ends.append("any higher")
+    return f" (The camera can't turn {' or '.join(ends)}{why}.)" if ends else ""
 
 
 def _redact(text: str) -> str:
@@ -522,6 +551,31 @@ class Turning:
             return abs(t["x_deg"]), abs(t["y_deg"])
         return t["pan_range"] / 2, t["tilt_range"] / 2
 
+    def room(self, pan: float, tilt: float) -> tuple[float, float]:
+        """How much of a turn by (pan, tilt) fits in its range from where it points (all of
+        it when that isn't known)."""
+        if not self.known:
+            return pan, tilt
+        pan_limit, tilt_limit = self._limits()
+        return (min(max(self.pan + pan, -pan_limit), pan_limit) - self.pan,
+                min(max(self.tilt + tilt, -tilt_limit), tilt_limit) - self.tilt)
+
+    def at_ends(self) -> list[str]:
+        """The ends of its range it's at, in words ('as low as it goes')."""
+        if not self.known:
+            return []
+        pan_limit, tilt_limit = self._limits()
+        ends = []
+        if self.pan <= -pan_limit + 1:
+            ends.append("as far left as it goes")
+        elif self.pan >= pan_limit - 1:
+            ends.append("as far right as it goes")
+        if self.tilt <= -tilt_limit + 1:
+            ends.append("as low as it goes")
+        elif self.tilt >= tilt_limit - 1:
+            ends.append("as high as it goes")
+        return ends
+
     async def _go(self, pan: float, tilt: float) -> None:
         """Straight there (the camera's own ONVIF), and wait until it's there: by where it says
         it points, since its "moving" isn't to be trusted (a C260 always says no). It starts
@@ -656,6 +710,9 @@ class Eyes:
         self._closed_told = False
         self._lock = asyncio.Lock()      # one look at a time (a turn takes a while)
         self._task: asyncio.Task | None = None
+        self._moves: deque = deque(maxlen=20)    # the camera following her looks: (when done, pan, tilt) ...
+        self._given_at = 0.0             # ... and the time of the last whole picture she was given
+        self._gaze: asyncio.Task | None = None   # the camera following a close look, while it does
 
     # ----- setup -----
 
@@ -823,6 +880,7 @@ class Eyes:
         try:
             text = LOOK_PROMPT.format(why=LOOK_WHY[why], facing=self.facing())
             self._look_picture = await asyncio.to_thread(with_grid, frame.jpeg)
+            self._given(frame)
             result = await self.on_look(text, self._look_picture)
         except Exception as e:
             logger.warning(f"👁️ her look failed: {e!r}")
@@ -839,9 +897,33 @@ class Eyes:
         logger.info(f"👁️ a look of her own ({why}): {result}")
 
     def _saw(self, frame: Frame | None) -> None:
-        if frame is not None:
+        if frame is not None and (not self._moves or frame.at >= self._moves[-1][0]):
             self._seen, self._big = frame, 0   # (changes count from what she's seen)
         self._seen_at = time.monotonic()
+
+    def _given(self, frame: Frame) -> None:
+        """She's been given this whole picture: squares she names mean it from now on."""
+        self._given_at = max(self._given_at, frame.at)
+
+    def _since_given(self) -> tuple[float, float]:
+        """How far the camera has turned (following her looks) since the last whole picture
+        she was given."""
+        moves = [(pan, tilt) for at, pan, tilt in self._moves if at > self._given_at]
+        return sum(m[0] for m in moves), sum(m[1] for m in moves)
+
+    def _now_box(self, box: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+        """A box in her last whole picture → where that is in the camera's picture now."""
+        pan, tilt = self._since_given()
+        dx, dy = pan / self.tune["h_fov"], tilt / self.tune["v_fov"]
+        return (box[0] - dx, box[1] + dy, box[2] - dx, box[3] + dy)
+
+    async def settled(self) -> None:
+        """Until the camera has finished following her last close look (at most SETTLE_WAIT_S)."""
+        if self._gaze is not None and not self._gaze.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(self._gaze), SETTLE_WAIT_S)
+            except (asyncio.TimeoutError, Exception):
+                pass
 
     # ----- what each of her turns gets (claude_brain.py) -----
 
@@ -855,14 +937,18 @@ class Eyes:
             if self._closed_told or self._switch_state != "off":   # (not read yet, or unreadable: nothing to say)
                 return "", [], None
             return f"({CLOSED})", [], ("closed",)
+        if self._gaze is not None and not self._gaze.done():
+            return "(Your eyes: the camera is still turning to follow your last close look.)", [], None
         frame = self.feed.latest()
         if frame is None:
             return "", [], None
-        if not fresh and self._seen is not None and change(frame.thumb, self._seen.thumb) < SAME:
+        followed = self._since_given() != (0.0, 0.0)   # (the camera has turned since her last picture)
+        if not fresh and not followed and self._seen is not None and change(frame.thumb, self._seen.thumb) < SAME:
             return f"(Your eyes: nothing has changed in front of you since your last picture. {self.facing()})", [], ("same",)
         text = f"(Your eyes, now: {self.facing()} Letters along the top, numbers down the side, for pointing."
         if fresh and self.views:
             text += " " + self.views_text()
+        self._given(frame)
         return text + ")", [with_grid(frame.jpeg)], ("seen", frame)
 
     def told(self, mark: tuple | None) -> None:
@@ -881,10 +967,12 @@ class Eyes:
         if not self.turning.known:
             return "Which way you're facing isn't known yet (it is after you turn to a view or look around)."
         pan, tilt = self.turning.pan, self.turning.tilt - self.tune["level_tilt"]
+        ends = self.turning.at_ends()
+        tail = f" ({', '.join(ends)})" if ends else ""
         near = min(self.views.items(), key=lambda kv: abs(kv[1][0] - pan) + abs(kv[1][1] - tilt), default=None)
         if near and abs(near[1][0] - pan) <= NEAR_VIEW_DEG and abs(near[1][1] - tilt) <= NEAR_VIEW_DEG:
-            return f"You're facing {near[0]}."
-        return f"You're facing {direction(pan, tilt)}."
+            return f"You're facing {near[0]}{tail}."
+        return f"You're facing {direction(pan, tilt)}{tail}."
 
     def views_text(self) -> str:
         if not self.views:
@@ -938,12 +1026,18 @@ class Eyes:
         if frame is None:
             return Seen("No picture came from the camera.", [])
         logger.info("👁️ she looks")
+        self._given(frame)
         return Seen(" ".join(filter(None, [said, "What's in front of you now.", self.facing()])), [with_grid(frame.jpeg)], frame)
 
     async def _zoom(self, at: str) -> Seen:
         box = area(at)
         if box is None:
             return Seen("Say which square to zoom in on, like 'C3', or a range like 'B2-D4'.", [])
+        now = self._now_box(box)
+        box = (max(0.0, now[0]), max(0.0, now[1]), min(1.0, now[2]), min(1.0, now[3]))
+        if box[2] - box[0] < 0.03 or box[3] - box[1] < 0.03:
+            return Seen(f"{at.upper()} of your last picture is out of view now: the camera has turned to follow your "
+                        f"last close look. Look, or turn with at = {at.upper()}, first.", [])
         full = await full_picture(self.full_url)
         source, note = full, ""
         if full is None:   # (the full stream didn't answer: the small picture, blurrier)
@@ -953,18 +1047,51 @@ class Eyes:
             source, note = frame.jpeg, " (from the small picture: the full one didn't come, so it's blurry)"
         jpeg, times = await asyncio.to_thread(close_up, source, box)
         logger.info(f"👁️ she zooms in on {at.upper()} ({times:.1f}x)")
-        return Seen(f"Close-up of {at.upper()}, about {times:.0f}x closer than your whole view{note}.", [jpeg])
+        follow = self._follow(box)
+        return Seen(f"Close-up of {at.upper()}, about {times:.0f}x closer than your whole view{note}.{follow}", [jpeg])
+
+    def _follow(self, box: tuple[float, float, float, float]) -> str:
+        """After a close look off the middle: the camera turns to put it in the middle (in the
+        background), as eyes follow what they look at. Only through the camera's own ONVIF
+        (quick, and it says where it points). Returns what she's told about it."""
+        turning, t = self.turning, self.tune
+        if turning is None or not turning.by_camera or not turning.known:
+            return ""
+        cx, cy = (box[0] + box[2]) / 2 - 0.5, (box[1] + box[3]) / 2 - 0.5
+        asked = (cx * t["h_fov"] if abs(cx) > CENTRE_OFF else 0.0, -cy * t["v_fov"] if abs(cy) > CENTRE_OFF else 0.0)
+        if asked == (0.0, 0.0):
+            return ""
+        pan, tilt = turning.room(*asked)
+        note = limit_note(asked, (pan, tilt), " to put it in the middle")
+        if abs(pan) < 2 and abs(tilt) < 2:
+            return note
+        self._gaze = asyncio.create_task(self._centre(pan, tilt))
+        return (f" The camera is turning {turned_words(pan, tilt)} to put it in the middle of your view.{note} "
+                "Squares you name still mean your last whole picture until you get a new one.")
+
+    async def _centre(self, pan: float, tilt: float) -> None:
+        try:
+            async with self._lock:
+                moved = await self.turning.by(pan, tilt)
+                self._moves.append((time.monotonic(), moved[0], moved[1]))
+                frame = await self.feed.next_after(time.monotonic())
+                if frame is not None:
+                    self._seen, self._big = frame, 0   # (her own turn isn't something happening in view)
+                logger.info(f"👁️ the camera follows her look ({turned_words(*moved)})")
+        except Exception as e:
+            logger.warning(f"👁️ the camera couldn't follow her look: {onvif_ptz.redact(str(e))}")
 
     async def _turn(self, to: str, at: str) -> Seen:
         turning, t = self.turning, self.tune
         target, said = None, ""
         box = area(at) if at else None
         words = to.strip().lower()
-        if box is not None:   # centre that square
-            pan = ((box[0] + box[2]) / 2 - 0.5) * t["h_fov"]
-            tilt = (0.5 - (box[1] + box[3]) / 2) * t["v_fov"]
-            moved = await turning.by(pan, tilt)
-            said = f"Turned to centre {at.upper()} ({direction(*moved)})."
+        if box is not None:   # centre that square (of her last picture)
+            box = self._now_box(box)
+            asked = (((box[0] + box[2]) / 2 - 0.5) * t["h_fov"], (0.5 - (box[1] + box[3]) / 2) * t["v_fov"])
+            moved = await turning.by(*asked)
+            said = (f"Turned to centre {at.upper()} ({turned_words(*moved)})." if max(map(abs, moved)) >= 1
+                    else "The camera didn't move.") + limit_note(asked, moved)
         elif words in ("home", "back", "back home") or self._view(words):
             name = "home" if words in ("back", "back home") else words
             name = self._view(name) or name
@@ -987,7 +1114,8 @@ class Eyes:
             pan = sum((float(n) if n else STEP[w]) * (-1 if w == "left" else 1) for w, n in moves if w in ("left", "right"))
             tilt = sum((float(n) if n else STEP[w]) * (1 if w == "up" else -1) for w, n in moves if w in ("up", "down"))
             moved = await turning.by(pan, tilt)
-            said = f"Turned {direction(*moved)}."
+            said = (f"Turned {turned_words(*moved)}." if max(map(abs, moved)) >= 1
+                    else "The camera didn't move.") + limit_note((pan, tilt), moved)
         logger.info(f"👁️ she turns ({said})")
         seen = await self._look_after_turn(said)
         return seen
@@ -998,6 +1126,7 @@ class Eyes:
             return Seen(said + " No picture came after that.", [])
         from app.cameras import CAMERAS
         await CAMERAS.note_seen("webcam", [frame.jpeg])
+        self._given(frame)
         return Seen(f"{said} What's in front of you now. {self.facing()}", [with_grid(frame.jpeg)], frame)
 
     async def _look_around(self) -> Seen:
@@ -1069,7 +1198,8 @@ class Eyes:
           mode: relative (distance, through Home Assistant), continuous (speed, seconds up to
                 1, through Home Assistant), direct (distance, a relative move sent to the
                 camera itself), absolute (x, y: go there, sent to the camera itself)
-          wait: seconds of pictures after each move (1-20); back: false = stay there.
+          wait: seconds of pictures after each move (1-20); back: false = stay there;
+          reverse: true = the other way (left, down).
         Words are ONVIF's own, not pan_sign's: degrees come out negative when the camera has
         them the other way round. The turn is followed picture by picture (frame-to-frame
         shifts added up), so big turns and slow motors are measured too."""
@@ -1092,14 +1222,17 @@ class Eyes:
             out: dict = {"ok": True, "mode": mode, "tune": dict(self.tune)}
             if mode in ("direct", "absolute"):
                 out["position_before"] = await cam.status()
+            sign = -1.0 if opts.get("reverse") else 1.0
             for axis in axes:
                 word, back = ("RIGHT", "LEFT") if axis == "pan" else ("UP", "DOWN")
+                if sign < 0:
+                    word, back = back, word
                 if mode == "absolute":
                     start = out["position_before"]
                     x, y = float(opts.get("x", 0.0)), float(opts.get("y", 0.0))
                     go, come_back = (lambda: cam.absolute(x, y)), (lambda: cam.absolute(start["x"], start["y"]))
                 elif mode == "direct":
-                    dx, dy = (distance, 0.0) if axis == "pan" else (0.0, distance)
+                    dx, dy = (sign * distance, 0.0) if axis == "pan" else (0.0, sign * distance)
                     go, come_back = (lambda: cam.relative(dx, dy)), (lambda: cam.relative(-dx, -dy))
                 else:
                     move = ({"move_mode": "ContinuousMove", "speed": speed, "continuous_duration": seconds}
@@ -1113,7 +1246,7 @@ class Eyes:
                 if mode == "continuous":
                     there["deg_per_s_at_speed"] = round(there["degrees"] / seconds, 1)
                 elif mode in ("relative", "direct"):
-                    there["per_unit"] = round(there["degrees"] / distance, 1)
+                    there["per_unit"] = round(there["degrees"] / (sign * distance), 1)
                 if mode in ("direct", "absolute"):
                     there["position_after"] = await cam.status()
                 if opts.get("back", True) is not False:

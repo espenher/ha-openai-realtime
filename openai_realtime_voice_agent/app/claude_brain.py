@@ -462,6 +462,7 @@ class ClaudeBrain(HAConversationAgent):
                     content += [{"type": "text", "text": watching}] + [_image(jpeg) for jpeg in film]
                 seeing, view, eyes_mark = ("", [], None)
                 if _EYES_TURN.get() and not shown:   # active mode: what's in front of her (eyes.py)
+                    await EYES.settled()   # (the camera may still be following her last close look)
                     seeing, view, eyes_mark = EYES.for_turn(fresh=not self._has_view())
                 if seeing:
                     content += [{"type": "text", "text": seeing}] + [_image(jpeg) for jpeg in view]
