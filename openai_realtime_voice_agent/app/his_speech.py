@@ -100,6 +100,11 @@ class HisSpeech:
         return not self._ended
 
     @property
+    def speaking(self) -> bool:
+        """Somebody (anybody) is talking right now."""
+        return self._speech
+
+    @property
     def heard(self) -> int:
         """Samples heard since the last reset."""
         return self._now

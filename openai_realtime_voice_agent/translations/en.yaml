@@ -288,6 +288,30 @@ configuration:
     description: >-
       input_boolean that lets her look through the webcam while it is on
       (also on the "Lola camera" page). Empty = input_boolean.lola_webcam.
+  lola_eyes_rtsp:
+    name: "👥 Persona · Eyes: camera stream"
+    description: >-
+      The room camera's own video, for her eyes, with the camera account's
+      login in it, e.g. rtsp://user:password@192.168.68.60:554/stream1 (a
+      Tapo's full stream; the small one is worked out from it). Empty = no
+      eyes. Turning uses the webcam entity above (its ONVIF integration).
+  lola_eyes_gap_minutes:
+    name: "👥 Persona · Eyes: looks of her own, at most every"
+    description: >-
+      Minutes. In active mode she gets a look of her own between turns when
+      something happens in view, but no sooner than this after she last had
+      the view. Empty = 3.
+  lola_eyes_privacy_switch:
+    name: "👥 Persona · Eyes: lens switch"
+    description: >-
+      Optional switch that hides the camera's lens while on (Tapo's privacy
+      mode). It's turned off while her eyes are open, on again after.
+  lola_eyes_person_sensor:
+    name: "👥 Persona · Eyes: person sensor"
+    description: >-
+      Optional binary_sensor for the camera's person detection: what gives her
+      a look of her own. Empty = found next to the camera entity if there is
+      one, else a big change in the picture.
   main_persona_enabled:
     name: "👥 Persona · Main persona in use"
     description: >-

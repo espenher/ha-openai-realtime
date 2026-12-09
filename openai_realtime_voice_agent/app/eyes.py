@@ -1,0 +1,985 @@
+"""Lola's eyes: the camera in Espen's living room (one that turns), hers to look through.
+
+How she sees
+- In active mode her eyes are open. Each of her turns comes with a small picture of what's
+  in front of her (GLIMPSE_WIDTH wide, about 300 tokens), or, when nothing has changed since
+  her last one, a line saying so (for_turn). Between turns, when something happens in view
+  (the camera sees a person, or the picture changes a lot) and she hasn't had the view for
+  the gap (lola_eyes_gap_minutes), she gets a turn of her own with the picture, and may say
+  something or nothing (on_look). Never in the first FIRST_LOOK_S of active mode.
+- With her eyes tool (claude_brain.py) she looks, zooms in (a sharp close-up cut from the
+  camera's full picture), turns the camera, sweeps the whole room into one picture, and
+  saves named views to turn back to (use). Outside active mode that's all there is: she
+  uses it when Espen asks, or when seeing helps with what he asked.
+- Her pictures have letters along the top and numbers down the side (COLUMNS x ROWS
+  squares), so she can point: "zoom C3", "turn H2" (centre that square).
+
+Where the pictures come from
+- The add-on reads the camera's own video over RTSP (option lola_eyes_rtsp, which has the
+  camera account's login in it, so it's never logged): its small stream at FEED_FPS
+  pictures a second while her eyes are open, the last KEEP_S kept in memory; its full
+  stream for one picture when she zooms. A Tapo's ".../stream1" is the full one, and
+  ".../stream2" (worked out from it) the small one.
+- Turning goes through Home Assistant's ONVIF integration (onvif.ptz on
+  lola_webcam_entity). The camera doesn't say where it points, so the add-on keeps count:
+  before it needs a direction it runs the camera to its left and bottom stops (calibrate),
+  and from there it adds up every turn. Saved views are directions in that count, kept in
+  /data/eyes.json. The numbers for this camera (how far a turn goes, its field of view)
+  are in TUNING, and can be changed in that file ("tune") without a new version.
+
+When she can't see
+- The webcam switch (lola_webcam_switch) is off: her eyes are closed, whatever she asks.
+- Optional lola_eyes_privacy_switch: a switch that hides the lens while it's on (Tapo's
+  privacy mode, e.g. from the Tapo Control integration). It's turned off while her eyes are
+  open and on again LINGER_S after (active mode over, or her last look).
+
+Nothing is saved: pictures stay in memory for KEEP_S. Her room's screen shows her
+deliberate looks (zoom, turn, look around, a look of her own), as with her other cameras;
+the small picture with each turn isn't shown there.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import difflib
+import io
+import json
+import logging
+import os
+import re
+import time
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Awaitable, Callable
+
+import aiohttp
+
+from app import ha_agent
+
+try:
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:   # (the add-on has both; without them her eyes aren't offered)
+    np = Image = ImageDraw = ImageFont = None
+
+logger = logging.getLogger(__name__)
+
+SETTINGS_FILE = Path(os.environ.get("EYES_SETTINGS", "/data/eyes.json"))
+FFMPEG = os.environ.get("EYES_FFMPEG", "ffmpeg")
+
+GLIMPSE_WIDTH = 640       # the small picture with each turn (640x360: about 300 tokens)
+FEED_FPS = 2              # small-stream pictures a second while her eyes are open
+KEEP_S = 20               # how long they're kept
+FRESH_S = 3               # a picture older than this isn't "now"
+FIRST_FRAME_S = 10        # how long a look waits for the small stream to start
+FULL_S = 10               # ... and for one picture from the full stream
+LINGER_S = 90             # after a look outside active mode, the stream (and the lens) stay open this long
+LENS_S = 3.0              # the lens takes this long to come out (privacy switch off)
+MEASURE_WAIT_S = 4.0      # measure(): how long a small turn is given before the next picture
+COLUMNS, ROWS = "ABCDEFGH", 5
+CLOSE_UP_MAX = 1024       # a close-up's longest side (about 800 tokens at most)
+SHEET_TILE = (512, 288)   # each direction in a look around (3 x 2 of them: about 1200 tokens)
+PERSON_KEEP_S = 20        # somebody who came into view while she was busy still counts this long
+SWITCH_EVERY_S = 5        # how often the webcam switch is read while it matters
+PERSON_EVERY_S = 2        # ... and the person sensor, in active mode
+FIRST_LOOK_S = 60         # no look of her own this soon after active mode starts
+DEFAULT_GAP_MIN = 3       # lola_eyes_gap_minutes: at least this long without the view before a look of her own
+# Change between two pictures (0 = the same, about 1 = nothing alike), on small grey copies
+# evened out for brightness, so the lights alone barely count:
+SAME = 0.15               # below this, nothing has changed
+BIG = 0.40                # above this, BIG_FRAMES pictures in a row: something happened
+BIG_FRAMES = 3
+NEAR_VIEW_DEG = 12        # this close to a saved view counts as facing it
+STEP = {"left": 30.0, "right": 30.0, "up": 15.0, "down": 15.0}   # a turn with no number
+
+# This camera's numbers (a Tapo C260; checked against the real one with measure()). Each can
+# be changed in SETTINGS_FILE under "tune".
+# (Tapo C260 datasheet: lens 91.5 x 46.1 degrees, motor 340 x 70. Per unit: a guess until measured.)
+TUNING = {
+    "pan_range": 340.0,        # degrees between its left and right stops
+    "tilt_range": 70.0,        # ... its bottom and top stops
+    "h_fov": 91.5,             # degrees its picture spans across ...
+    "v_fov": 46.1,             # ... and up and down
+    "pan_per_unit": 170.0,     # degrees an ONVIF relative move of distance 1.0 turns it sideways ...
+    "tilt_per_unit": 35.0,     # ... and up or down
+    "deg_per_s": 40.0,         # how fast it turns
+    "settle_s": 1.2,           # after a turn, until a picture is still and sharp
+    "stop_s": 7.0,             # turning this long at full speed reaches a stop from anywhere
+    "level_tilt": 0.0,         # the tilt (from the middle of its range) that looks straight ahead
+}
+SWEEP = (-150.0, -90.0, -30.0, 30.0, 90.0, 150.0)   # look around: these directions, 3 x 2
+
+ACTIONS = ("look", "zoom", "turn", "look_around", "save_view", "forget_view")
+TOOL_NAME = "eyes"
+TOOL = {
+    "name": TOOL_NAME,
+    "description": (
+        "Your eyes: the camera in Espen's living room. You see the pictures yourself. They have "
+        "letters A-H along the top and numbers 1-5 down the side, so you can point at a square "
+        "like C3. do: 'look' (what's in front of you now); 'zoom' with at = a square or a range "
+        "like 'C3' or 'B2-D4' (a sharp close-up from the camera's full picture); 'turn' with to = "
+        "a saved view, 'home', or a direction like 'left 40' or 'up 15' (degrees), or with at = a "
+        "square to centre (the motor can be heard and takes a moment, so zoom instead when the "
+        "thing is already in view); 'look_around' (the whole room in one picture, about 25 "
+        "seconds: to find something out of view); 'save_view' with name (names the way you're "
+        "facing, e.g. 'desk', to turn back to later); 'forget_view' with name. In active mode a "
+        "small picture of what's in front of you already comes with each turn. Otherwise use "
+        "your eyes when Espen asks you to, or when seeing would help with what he asked. They "
+        "only work while he has the camera switched on."),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "do": {"type": "string", "enum": list(ACTIONS)},
+            "at": {"type": "string"},
+            "to": {"type": "string"},
+            "name": {"type": "string"},
+        },
+        "required": ["do"],
+    },
+}
+
+LOOK_PROMPT = (
+    "(Not said by the user. Your eyes caught something: {why}. The picture is what's in front of "
+    "you now. {facing} Don't describe it: anybody there sees it too. If it gives you something "
+    "to say, say it in a sentence or two: a reaction, a question, a joke. If not, reply only "
+    "[quiet].)")
+LOOK_WHY = {"person": "the camera noticed somebody moving", "change": "the view changed a lot"}
+CLOSED = "Your eyes are closed: Espen has the camera switched off."
+
+
+@dataclass
+class Frame:
+    at: float         # time.monotonic() when it arrived
+    jpeg: bytes       # GLIMPSE_WIDTH wide
+    thumb: object     # small grey copy, evened out (for change)
+
+
+@dataclass
+class Seen:
+    """What a look gives her: words, and the pictures (JPEGs) with them."""
+    text: str
+    pictures: list[bytes]
+    view: Frame | None = None   # a whole view she now has (she knows what's in front of her)
+
+
+# ---------- pictures ----------
+
+def thumb(jpeg: bytes):
+    """A 32x18 grey copy, evened out for brightness (for change())."""
+    image = Image.open(io.BytesIO(jpeg))
+    image.draft("L", (80, 45))   # (decodes a JPEG at a fraction of its size: quick)
+    small = np.asarray(image.convert("L").resize((32, 18)), np.float32)
+    small = small - small.mean()
+    spread = small.std()
+    return small / spread if spread > 2 else small / 2   # (a dark, flat picture: kept small)
+
+
+def change(a, b) -> float:
+    """How different two thumbs are: 0 the same, about 1 nothing alike."""
+    if a is None or b is None:
+        return 1.0
+    return float(np.mean(np.abs(a - b))) / 1.13
+
+
+def shift(a: bytes, b: bytes, width: int = 160) -> tuple[float, float]:
+    """How far the picture moved from a to b, as fractions of its width and height (phase
+    correlation; positive: things moved right / down, i.e. the camera turned left / up)."""
+    def grey(jpeg):
+        image = Image.open(io.BytesIO(jpeg)).convert("L")
+        image = image.resize((width, round(width * image.height / image.width)))
+        arr = np.asarray(image, np.float32)
+        arr = arr - arr.mean()
+        return arr * np.outer(np.hanning(arr.shape[0]), np.hanning(arr.shape[1]))
+    fa, fb = np.fft.fft2(grey(a)), np.fft.fft2(grey(b))
+    cross = fb * np.conj(fa)
+    corr = np.fft.ifft2(cross / (np.abs(cross) + 1e-9)).real
+    y, x = np.unravel_index(int(np.argmax(corr)), corr.shape)
+    h, w = corr.shape
+    if y > h // 2:
+        y -= h
+    if x > w // 2:
+        x -= w
+    return x / w, y / h
+
+
+def _font(size: int):
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:   # (older Pillow: one small font)
+        return ImageFont.load_default()
+
+
+def _label(draw, xy: tuple[float, float], text: str, font, anchor: str, stroke: int = 2) -> None:
+    """White text with a dark edge; anchored where the font allows it."""
+    try:
+        draw.text(xy, text, font=font, fill="white", anchor=anchor, stroke_width=stroke, stroke_fill="black")
+    except (ValueError, TypeError):   # (a bitmap font: no anchors, no edge)
+        draw.text((xy[0] - (4 if anchor[0] == "m" else 0), xy[1] - (6 if anchor[1] == "m" else 0)), text, font=font, fill="white")
+
+
+def with_grid(jpeg: bytes) -> bytes:
+    """The picture with A-H along the top and 1-5 down the left side, and small ticks between."""
+    image = Image.open(io.BytesIO(jpeg)).convert("RGB")
+    w, h = image.size
+    draw, font = ImageDraw.Draw(image), _font(max(11, h // 26))
+    cw, rh = w / len(COLUMNS), h / ROWS
+    for i, letter in enumerate(COLUMNS):
+        if i:
+            draw.line([(i * cw, 0), (i * cw, h // 40 + 3)], fill="white", width=1)
+        _label(draw, ((i + 0.5) * cw, 2), letter, font, "ma")
+    for j in range(ROWS):
+        if j:
+            draw.line([(0, j * rh), (w // 70 + 3, j * rh)], fill="white", width=1)
+        _label(draw, (4, (j + 0.5) * rh), str(j + 1), font, "lm")
+    out = io.BytesIO()
+    image.save(out, "JPEG", quality=85)
+    return out.getvalue()
+
+
+def area(text: str) -> tuple[float, float, float, float] | None:
+    """'C3' or 'B2-D4' as (left, top, right, bottom), fractions of the picture."""
+    cells = re.findall(r"([A-Ha-h])\s*([1-5])", text or "")
+    if not cells or len(cells) > 2:
+        return None
+    cols = [COLUMNS.index(c.upper()) for c, _ in cells]
+    rows = [int(r) - 1 for _, r in cells]
+    return (min(cols) / len(COLUMNS), min(rows) / ROWS, (max(cols) + 1) / len(COLUMNS), (max(rows) + 1) / ROWS)
+
+
+def close_up(jpeg: bytes, box: tuple[float, float, float, float]) -> tuple[bytes, float]:
+    """The part of a picture in box, widened to 16:9 round its middle, no bigger than
+    CLOSE_UP_MAX. Returns (JPEG, how many times closer than the whole picture)."""
+    image = Image.open(io.BytesIO(jpeg)).convert("RGB")
+    W, H = image.size
+    x0, y0, x1, y1 = box[0] * W, box[1] * H, box[2] * W, box[3] * H
+    cw, ch = x1 - x0, y1 - y0
+    if cw / ch < 16 / 9:
+        cw = ch * 16 / 9
+    else:
+        ch = cw * 9 / 16
+    cw, ch = min(cw, W), min(ch, H)
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    left = min(max(cx - cw / 2, 0), W - cw)
+    top = min(max(cy - ch / 2, 0), H - ch)
+    part = image.crop((round(left), round(top), round(left + cw), round(top + ch)))
+    part.thumbnail((CLOSE_UP_MAX, CLOSE_UP_MAX))
+    out = io.BytesIO()
+    part.save(out, "JPEG", quality=88)
+    return out.getvalue(), W / cw
+
+
+def sheet(tiles: list[tuple[str, bytes]]) -> bytes:
+    """Pictures side by side, 3 to a row, each with its label at the top."""
+    tw, th = SHEET_TILE
+    rows = (len(tiles) + 2) // 3
+    board = Image.new("RGB", (tw * 3, th * rows), "black")
+    draw, font = ImageDraw.Draw(board), _font(18)
+    for i, (label, jpeg) in enumerate(tiles):
+        x, y = (i % 3) * tw, (i // 3) * th
+        if jpeg:
+            tile = Image.open(io.BytesIO(jpeg)).convert("RGB").resize((tw, th))
+            board.paste(tile, (x, y))
+        draw.rectangle([x, y, x + tw - 1, y + th - 1], outline="black", width=2)
+        _label(draw, (x + tw // 2, y + 4), label, font, "ma", stroke=3)
+    out = io.BytesIO()
+    board.save(out, "JPEG", quality=85)
+    return out.getvalue()
+
+
+def direction(pan: float, tilt: float) -> str:
+    """'left 40°, a little up' and the like (pan, tilt from straight ahead)."""
+    side = "straight ahead" if abs(pan) < 5 else f"{'left' if pan < 0 else 'right'} {abs(pan):.0f}°"
+    if abs(tilt) >= 5:
+        side += f", {'up' if tilt > 0 else 'down'} {abs(tilt):.0f}°"
+    return side
+
+
+def _redact(text: str) -> str:
+    """No login in the log (rtsp://user:password@...)."""
+    return re.sub(r"(\w+://)[^/@\s]+@", r"\1…@", text)
+
+
+def _input_args(url: str) -> list[str]:
+    if url.startswith("lavfi:"):   # (tests: ffmpeg's own test pictures)
+        return ["-re", "-f", "lavfi", "-i", url[6:]]
+    return ["-rtsp_transport", "tcp", "-timeout", "5000000", "-i", url]
+
+
+# ---------- the small stream ----------
+
+class Feed:
+    """The camera's small stream, FEED_FPS pictures a second, while it's wanted."""
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+        self.frames: deque[Frame] = deque()
+        self.wanted = False
+        self._task: asyncio.Task | None = None
+        self._proc: asyncio.subprocess.Process | None = None
+        self._new = asyncio.Event()
+
+    @property
+    def running(self) -> bool:
+        return self._task is not None and not self._task.done()
+
+    def start(self) -> None:
+        self.wanted = True
+        if not self.running:
+            self._task = asyncio.create_task(self._run())
+
+    async def stop(self) -> None:
+        self.wanted = False
+        if self._proc is not None and self._proc.returncode is None:
+            self._proc.kill()
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._task = None
+        self.frames.clear()
+
+    def latest(self, fresh_s: float = FRESH_S) -> Frame | None:
+        if self.frames and time.monotonic() - self.frames[-1].at <= fresh_s:
+            return self.frames[-1]
+        return None
+
+    async def next_after(self, when: float, timeout: float = FIRST_FRAME_S) -> Frame | None:
+        """The first picture that arrives after `when` (time.monotonic())."""
+        until = time.monotonic() + timeout
+        while True:
+            if self.frames and self.frames[-1].at > when:
+                return self.frames[-1]
+            left = until - time.monotonic()
+            if left <= 0:
+                return None
+            self._new.clear()
+            try:
+                await asyncio.wait_for(self._new.wait(), left)
+            except asyncio.TimeoutError:
+                return None
+
+    async def _run(self) -> None:
+        failures = 0
+        while self.wanted:
+            started = time.monotonic()
+            error = await self._read_once()
+            if not self.wanted:
+                return
+            failures = failures + 1 if time.monotonic() - started < 30 else 1
+            logger.warning(f"👁️ the camera's stream stopped{': ' + error if error else ''}; again in {min(30, 3 * failures)}s")
+            await asyncio.sleep(min(30, 3 * failures))
+
+    async def _read_once(self) -> str:
+        args = [FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin", "-fflags", "nobuffer",
+                *_input_args(self.url), "-an", "-vf", f"fps={FEED_FPS},scale={GLIMPSE_WIDTH}:-2",
+                "-c:v", "mjpeg", "-q:v", "5", "-f", "image2pipe", "-"]
+        try:
+            self._proc = await asyncio.create_subprocess_exec(
+                *args, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        except OSError as e:
+            return f"couldn't run ffmpeg ({e.__class__.__name__})"
+        last_error: list[bytes] = []
+
+        async def drain() -> None:   # (read it all, or ffmpeg could stall on a full pipe)
+            async for line in self._proc.stderr:
+                if line.strip():
+                    last_error[:] = [line]
+        errors = asyncio.create_task(drain())
+        buffer = b""
+        try:
+            while True:
+                chunk = await self._proc.stdout.read(65536)
+                if not chunk:
+                    break
+                buffer += chunk
+                while True:
+                    start = buffer.find(b"\xff\xd8")
+                    if start < 0:
+                        buffer = b""
+                        break
+                    end = buffer.find(b"\xff\xd9", start + 2)
+                    if end < 0:
+                        buffer = buffer[start:]
+                        break
+                    jpeg, buffer = buffer[start:end + 2], buffer[end + 2:]
+                    self._add(jpeg)
+        finally:
+            if self._proc.returncode is None:
+                self._proc.kill()
+            await self._proc.wait()
+        try:
+            await asyncio.wait_for(errors, 2)
+        except Exception:
+            errors.cancel()
+        err = last_error[0].decode("utf-8", "replace").strip() if last_error else ""
+        return _redact(err or f"ffmpeg ended ({self._proc.returncode})")[:200]
+
+    def _add(self, jpeg: bytes) -> None:
+        try:
+            small = thumb(jpeg)
+        except Exception:
+            return
+        now = time.monotonic()
+        self.frames.append(Frame(now, jpeg, small))
+        while self.frames and now - self.frames[0].at > KEEP_S:
+            self.frames.popleft()
+        self._new.set()
+
+
+async def full_picture(url: str) -> bytes | None:
+    """One picture from the camera's full stream (a few seconds: it waits for a whole frame)."""
+    args = [FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin", *_input_args(url),
+            "-an", "-frames:v", "1", "-c:v", "mjpeg", "-q:v", "3", "-f", "image2pipe", "-"]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *args, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    except OSError as e:
+        logger.warning(f"👁️ couldn't run ffmpeg: {e.__class__.__name__}")
+        return None
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), FULL_S)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        logger.warning(f"👁️ no full picture from the camera within {FULL_S}s")
+        return None
+    if not out.startswith(b"\xff\xd8"):
+        text = err.decode("utf-8", "replace").strip().splitlines()
+        logger.warning(f"👁️ no full picture from the camera: {_redact(text[-1] if text else str(proc.returncode))[:200]}")
+        return None
+    return out
+
+
+# ---------- turning ----------
+
+class Turning:
+    """The camera's motor, through Home Assistant's ONVIF integration. Directions are
+    degrees from the middle of its range (pan: left is negative; tilt: up is positive), and
+    None until calibrate() has found its stops."""
+
+    def __init__(self, entity: str, tune: dict) -> None:
+        self.entity = entity
+        self.tune = tune
+        self.pan: float | None = None
+        self.tilt: float | None = None
+
+    @property
+    def known(self) -> bool:
+        return self.pan is not None and self.tilt is not None
+
+    async def _ptz(self, **data) -> None:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as http:
+            async with http.post(f"{ha_agent.HA_API}/services/onvif/ptz", json={"entity_id": self.entity, **data},
+                                 headers=ha_agent._headers()) as r:
+                if r.status >= 300:
+                    raise RuntimeError(f"Home Assistant wouldn't turn the camera (HTTP {r.status})")
+
+    async def calibrate(self) -> None:
+        """Run it to its left and bottom stops: from there, where it points is known."""
+        t = self.tune
+        await self._ptz(move_mode="ContinuousMove", pan="LEFT", tilt="DOWN", speed=1.0, continuous_duration=t["stop_s"])
+        await asyncio.sleep(0.5)
+        self.pan, self.tilt = -t["pan_range"] / 2, -t["tilt_range"] / 2
+        logger.info("👁️ the camera found its stops (where it points is known again)")
+
+    async def by(self, pan: float, tilt: float) -> tuple[float, float]:
+        """Turn by these many degrees (kept within its stops, when they're known). Returns
+        how far it really turned."""
+        t = self.tune
+        if self.known:
+            pan = min(max(self.pan + pan, -t["pan_range"] / 2), t["pan_range"] / 2) - self.pan
+            tilt = min(max(self.tilt + tilt, -t["tilt_range"] / 2), t["tilt_range"] / 2) - self.tilt
+        for degrees, per_unit, axis, word in ((pan, t["pan_per_unit"], "pan", ("LEFT", "RIGHT")),
+                                              (tilt, t["tilt_per_unit"], "tilt", ("DOWN", "UP"))):
+            if abs(degrees) < 1:
+                continue
+            distance = min(1.0, abs(degrees) / per_unit)
+            await self._ptz(move_mode="RelativeMove", **{axis: word[degrees > 0]}, distance=round(distance, 4), speed=1.0)
+            await asyncio.sleep(abs(degrees) / t["deg_per_s"])
+        if self.known:
+            self.pan, self.tilt = self.pan + pan, self.tilt + tilt
+        await asyncio.sleep(t["settle_s"])
+        return pan, tilt
+
+    async def to(self, pan: float, tilt: float) -> None:
+        if not self.known:
+            await self.calibrate()
+        await self.by(pan - self.pan, tilt - self.tilt)
+
+
+# ---------- her eyes ----------
+
+class Eyes:
+    def __init__(self) -> None:
+        self.rtsp = os.environ.get("LOLA_EYES_RTSP", "").strip()
+        self.entity = os.environ.get("LOLA_WEBCAM_ENTITY", "").strip()
+        self.switch = os.environ.get("LOLA_WEBCAM_SWITCH", "").strip() or "input_boolean.lola_webcam"
+        self.privacy = os.environ.get("LOLA_EYES_PRIVACY_SWITCH", "").strip()
+        self.person = os.environ.get("LOLA_EYES_PERSON_SENSOR", "").strip()
+        try:
+            self.gap_s = max(1.0, float(os.environ.get("LOLA_EYES_GAP_MINUTES") or DEFAULT_GAP_MIN)) * 60
+        except ValueError:
+            self.gap_s = DEFAULT_GAP_MIN * 60
+        self.configured = bool(self.rtsp) and np is not None
+        self.full_url = self.rtsp
+        self.small_url = self.rtsp[:-1] + "2" if self.rtsp.endswith("/stream1") else self.rtsp
+        self.settings = self._load()
+        self.tune = TUNING | {k: float(v) for k, v in (self.settings.get("tune") or {}).items() if k in TUNING}
+        self.views: dict[str, list[float]] = dict(self.settings.get("views") or {})
+        self.feed = Feed(self.small_url)
+        self.turning = Turning(self.entity, self.tune) if self.entity else None
+        self.on_look: Callable[[str, bytes], Awaitable[str]] | None = None
+        self._active: Callable[[], bool] = lambda: False
+        self._free: Callable[[], bool] = lambda: False
+        self._switch_state, self._switch_read = "unknown", 0.0
+        self._until = 0.0                # the stream stays on until then (a look outside active mode)
+        self._opened_at = 0.0            # when active mode last opened her eyes
+        self._was_active = False
+        self._hidden: bool | None = None   # the lens (privacy switch), as last set
+        self._seen: Frame | None = None  # the last whole view she had ...
+        self._seen_at = 0.0              # ... and when she last had the view (also "unchanged")
+        self._big = 0
+        self._person_on, self._person_read, self._person_at = None, 0.0, -1e9
+        self._look_picture: bytes | None = None   # the picture of her last look of her own
+        self._looking = False            # a look of her own is under way
+        self._closed_told = False
+        self._lock = asyncio.Lock()      # one look at a time (a turn takes a while)
+        self._task: asyncio.Task | None = None
+
+    # ----- setup -----
+
+    def connect(self, *, active: Callable[[], bool], free: Callable[[], bool],
+                on_look: Callable[[str, bytes], Awaitable[str]]) -> None:
+        """active(): active mode is on. free(): nobody's talking and nothing's being answered.
+        on_look(text, picture): async, she gets a turn of her own with the picture; returns
+        "ok…", "quiet" or why not (websocket_handler's _say_unprompted)."""
+        self._active, self._free, self.on_look = active, free, on_look
+
+    async def start(self) -> None:
+        if not self.configured:
+            if self.rtsp and np is None:
+                logger.warning("👁️ her eyes need numpy and Pillow, which aren't here")
+            return
+        if self.turning is not None and not self.person:
+            self.person = await self._find_person_sensor()
+        logger.info(f"👁️ her eyes: the camera's stream{' and ' + self.entity + ' to turn' if self.turning else ' (no camera entity, so no turning)'}"
+                    f"; switch {self.switch}; looks of her own at most every {self.gap_s / 60:g} min"
+                    + (f", when {self.person} sees somebody" if self.person else ", when the picture changes a lot")
+                    + (f"; lens hidden by {self.privacy}" if self.privacy else ""))
+        self._task = asyncio.create_task(self._mind())
+
+    def _load(self) -> dict:
+        try:
+            return json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+
+    def _save(self) -> None:
+        self.settings["views"] = self.views
+        try:
+            SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            SETTINGS_FILE.write_text(json.dumps(self.settings, indent=1), encoding="utf-8")
+        except OSError as e:
+            logger.warning(f"👁️ couldn't save her views: {e!r}")
+
+    def set_tune(self, changes: dict) -> dict:
+        """Change some of TUNING (kept in SETTINGS_FILE). Returns them all."""
+        for key, value in changes.items():
+            if key in TUNING:
+                self.tune[key] = float(value)
+        self.settings["tune"] = {k: v for k, v in self.tune.items() if v != TUNING[k]}
+        self._save()
+        return dict(self.tune)
+
+    # ----- Home Assistant -----
+
+    async def _state(self, entity: str) -> str:
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as http:
+                async with http.get(f"{ha_agent.HA_API}/states/{entity}", headers=ha_agent._headers()) as r:
+                    if r.status == 404:
+                        return "missing"
+                    if r.status != 200:
+                        return "unknown"
+                    return str((await r.json()).get("state"))
+        except Exception:
+            return "unknown"
+
+    async def _service(self, domain: str, service: str, entity: str) -> bool:
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as http:
+                async with http.post(f"{ha_agent.HA_API}/services/{domain}/{service}", json={"entity_id": entity},
+                                     headers=ha_agent._headers()) as r:
+                    return r.status < 300
+        except Exception as e:
+            logger.warning(f"👁️ {domain}.{service} on {entity} failed: {e!r}")
+            return False
+
+    async def _find_person_sensor(self) -> str:
+        """The camera's person detection, if Home Assistant has one next to its camera entity."""
+        stem = re.sub(r"_(main|minor|sub|hd|sd)?_?(stream|profile_?\d*)$|_(main|minor|sub|hd|sd)$", "",
+                      self.entity.split(".", 1)[-1])
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as http:
+                async with http.get(f"{ha_agent.HA_API}/states", headers=ha_agent._headers()) as r:
+                    states = await r.json() if r.status == 200 else []
+        except Exception:
+            states = []
+        found = sorted(s["entity_id"] for s in states if isinstance(s, dict)
+                       and str(s.get("entity_id", "")).startswith("binary_sensor.")
+                       and stem and stem in s["entity_id"] and re.search(r"person|people|human", s["entity_id"]))
+        return found[0] if found else ""
+
+    async def switch_on(self, now: bool = False) -> bool:
+        if now or time.monotonic() - self._switch_read >= SWITCH_EVERY_S:
+            self._switch_state, self._switch_read = await self._state(self.switch), time.monotonic()
+        return self._switch_state == "on"
+
+    async def _set_hidden(self, hidden: bool) -> None:
+        """The lens tucked away or out (privacy switch), if there is one."""
+        if not self.privacy or self._hidden is hidden:
+            return
+        if await self._service("switch" if self.privacy.startswith("switch.") else "homeassistant",
+                               "turn_on" if hidden else "turn_off", self.privacy):
+            self._hidden = hidden
+            logger.info(f"👁️ her eyes {'closed (lens hidden)' if hidden else 'open (lens out)'}")
+            if self.turning is not None:
+                self.turning.pan = self.turning.tilt = None   # (where it points after that isn't known)
+            if not hidden:
+                await asyncio.sleep(LENS_S)   # (the lens comes out)
+
+    # ----- keeping them open while needed -----
+
+    async def _mind(self) -> None:
+        while True:
+            try:
+                await self._mind_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning(f"👁️ minding her eyes failed: {e!r}")
+            await asyncio.sleep(1)
+
+    async def _mind_once(self) -> None:
+        now = time.monotonic()
+        active = self._active()
+        if active and not self._was_active:
+            self._opened_at = now
+        self._was_active = active
+        wanted = (active or now < self._until) and await self.switch_on()
+        if wanted:
+            if not self.feed.running:
+                await self._set_hidden(False)
+                self.feed.start()
+                logger.info("👁️ her eyes are open" + (" (active mode)" if active else ""))
+            if active:
+                await self._maybe_look(now)
+        elif self.feed.running or self.feed.wanted:
+            await self.feed.stop()
+            self._seen, self._big = None, 0
+            logger.info("👁️ her eyes are closed")
+            await self._set_hidden(True)
+        elif self.privacy and self._hidden is None:   # (at startup: closed until they're wanted)
+            await self._set_hidden(True)
+
+    async def _maybe_look(self, now: float) -> None:
+        """Between turns in active mode: something happened in view, and she hasn't had the
+        view for the gap → a turn of her own."""
+        frame = self.feed.latest()
+        if frame is None:
+            return
+        score = change(frame.thumb, self._seen.thumb if self._seen else None)
+        self._big = self._big + 1 if score > BIG else 0
+        appeared = False
+        if self.person and now - self._person_read >= PERSON_EVERY_S:
+            state, self._person_read = await self._state(self.person), now
+            if state == "on" and self._person_on is False:
+                self._person_at = now
+            self._person_on = state == "on" if state in ("on", "off") else self._person_on
+        appeared = now - self._person_at <= PERSON_KEEP_S
+        why = "person" if appeared else "change" if self._big >= BIG_FRAMES else ""
+        if (not why or score < SAME or self._looking or self.on_look is None or self._lock.locked()
+                or now - self._opened_at < FIRST_LOOK_S or now - self._seen_at < self.gap_s or not self._free()):
+            return
+        self._looking = True
+        asyncio.create_task(self._look_of_her_own(frame, why))
+
+    async def _look_of_her_own(self, frame: Frame, why: str) -> None:
+        try:
+            text = LOOK_PROMPT.format(why=LOOK_WHY[why], facing=self.facing())
+            self._look_picture = await asyncio.to_thread(with_grid, frame.jpeg)
+            result = await self.on_look(text, self._look_picture)
+        except Exception as e:
+            logger.warning(f"👁️ her look failed: {e!r}")
+            result = "failed"
+        finally:
+            self._looking = False
+        if result.startswith("ok") or result == "quiet":
+            self._saw(frame)
+            self._big, self._person_at = 0, -1e9
+            from app.cameras import CAMERAS   # (late: cameras is heavier, and not needed before)
+            await CAMERAS.note_seen("webcam", [frame.jpeg])
+        else:
+            self._seen_at = time.monotonic() - self.gap_s + 30   # (busy: try again in half a minute at the soonest)
+        logger.info(f"👁️ a look of her own ({why}): {result}")
+
+    def _saw(self, frame: Frame | None) -> None:
+        if frame is not None:
+            self._seen, self._big = frame, 0   # (changes count from what she's seen)
+        self._seen_at = time.monotonic()
+
+    # ----- what each of her turns gets (claude_brain.py) -----
+
+    def for_turn(self, fresh: bool = False) -> tuple[str, list[bytes], tuple | None]:
+        """(words, pictures, a mark for told()) for her next turn: in active mode, what's in
+        front of her, or that nothing has changed. fresh: she needs the picture anyway (a new
+        conversation, or her last one has left it)."""
+        if not self.configured or not self._active():
+            return "", [], None
+        if self._switch_state != "on":
+            if self._closed_told or self._switch_state != "off":   # (not read yet, or unreadable: nothing to say)
+                return "", [], None
+            return f"({CLOSED})", [], ("closed",)
+        frame = self.feed.latest()
+        if frame is None:
+            return "", [], None
+        if not fresh and self._seen is not None and change(frame.thumb, self._seen.thumb) < SAME:
+            return f"(Your eyes: nothing has changed in front of you since your last picture. {self.facing()})", [], ("same",)
+        text = f"(Your eyes, now: {self.facing()} Letters along the top, numbers down the side, for pointing."
+        if fresh and self.views:
+            text += " " + self.views_text()
+        return text + ")", [with_grid(frame.jpeg)], ("seen", frame)
+
+    def told(self, mark: tuple | None) -> None:
+        """Her turn with for_turn()'s part went through."""
+        if not mark:
+            return
+        self._closed_told = mark[0] == "closed"
+        if mark[0] == "seen":
+            self._saw(mark[1])
+        elif mark[0] == "same":
+            self._saw(None)
+
+    def facing(self) -> str:
+        if self.turning is None:
+            return ""
+        if not self.turning.known:
+            return "Which way you're facing isn't known yet (it is after you turn to a view or look around)."
+        pan, tilt = self.turning.pan, self.turning.tilt - self.tune["level_tilt"]
+        near = min(self.views.items(), key=lambda kv: abs(kv[1][0] - pan) + abs(kv[1][1] - tilt), default=None)
+        if near and abs(near[1][0] - pan) <= NEAR_VIEW_DEG and abs(near[1][1] - tilt) <= NEAR_VIEW_DEG:
+            return f"You're facing {near[0]}."
+        return f"You're facing {direction(pan, tilt)}."
+
+    def views_text(self) -> str:
+        if not self.views:
+            return "No saved views yet."
+        return "Saved views: " + ", ".join(f"{name} ({direction(*at)})" for name, at in self.views.items()) + "."
+
+    # ----- her eyes tool (claude_brain.py) -----
+
+    async def use(self, arguments: dict) -> Seen:
+        do = str(arguments.get("do") or "look")
+        if not self.configured:
+            return Seen("Your eyes aren't set up.", [])
+        if not await self.switch_on(now=True):
+            return Seen(CLOSED, [])
+        if do in ("turn", "look_around", "save_view") and self.turning is None:
+            return Seen("Your eyes can't turn: the add-on doesn't know the camera's entity.", [])
+        async with self._lock:
+            self._until = time.monotonic() + LINGER_S
+            if do == "save_view":
+                return self._save_view(str(arguments.get("name") or ""))
+            if do == "forget_view":
+                return self._forget_view(str(arguments.get("name") or ""))
+            if not await self._open():
+                return Seen("Your eyes didn't open: no picture came from the camera.", [])
+            if do == "zoom":
+                return await self._zoom(str(arguments.get("at") or ""))
+            if do == "turn":
+                return await self._turn(str(arguments.get("to") or ""), str(arguments.get("at") or ""))
+            if do == "look_around":
+                return await self._look_around()
+            return await self._look()
+
+    async def _open(self) -> bool:
+        """The stream on (and the lens out) for a look; True once a picture has come."""
+        if not self.feed.running:
+            await self._set_hidden(False)
+            self.feed.start()
+        return self.feed.latest() is not None or await self.feed.next_after(0) is not None
+
+    async def _look(self, said: str = "") -> Seen:
+        frame = self.feed.latest() or await self.feed.next_after(time.monotonic())
+        if frame is None:
+            return Seen("No picture came from the camera.", [])
+        logger.info("👁️ she looks")
+        return Seen(" ".join(filter(None, [said, "What's in front of you now.", self.facing()])), [with_grid(frame.jpeg)], frame)
+
+    async def _zoom(self, at: str) -> Seen:
+        box = area(at)
+        if box is None:
+            return Seen("Say which square to zoom in on, like 'C3', or a range like 'B2-D4'.", [])
+        full = await full_picture(self.full_url)
+        source, note = full, ""
+        if full is None:   # (the full stream didn't answer: the small picture, blurrier)
+            frame = self.feed.latest()
+            if frame is None:
+                return Seen("No picture came from the camera.", [])
+            source, note = frame.jpeg, " (from the small picture: the full one didn't come, so it's blurry)"
+        jpeg, times = await asyncio.to_thread(close_up, source, box)
+        logger.info(f"👁️ she zooms in on {at.upper()} ({times:.1f}x)")
+        return Seen(f"Close-up of {at.upper()}, about {times:.0f}x closer than your whole view{note}.", [jpeg])
+
+    async def _turn(self, to: str, at: str) -> Seen:
+        turning, t = self.turning, self.tune
+        target, said = None, ""
+        box = area(at) if at else None
+        words = to.strip().lower()
+        if box is not None:   # centre that square
+            pan = ((box[0] + box[2]) / 2 - 0.5) * t["h_fov"]
+            tilt = (0.5 - (box[1] + box[3]) / 2) * t["v_fov"]
+            moved = await turning.by(pan, tilt)
+            said = f"Turned to centre {at.upper()} ({direction(*moved)})."
+        elif words in ("home", "back", "back home") or self._view(words):
+            name = "home" if words in ("back", "back home") else words
+            name = self._view(name) or name
+            if name in self.views:
+                pan, tilt = self.views[name]
+            elif name == "home":
+                pan, tilt = 0.0, 0.0
+            else:
+                return Seen(f"There's no saved view called {to}. {self.views_text()}", [])
+            target = (pan, tilt + t["level_tilt"])
+            calibrated = turning.known
+            await turning.to(*target)
+            said = f"Turned to {name}." + ("" if calibrated else " (The camera found its stops first.)")
+        else:
+            moves = re.findall(r"(left|right|up|down)\s*(\d+(?:\.\d+)?)?", words)
+            if not moves:
+                start = f"There's no saved view called {to.strip()}. " if words else ""
+                return Seen(start + "Say where to turn: a saved view, 'home', a direction like 'left 40' or 'up 15', "
+                            "or a square to centre with at. " + self.views_text(), [])
+            pan = sum((float(n) if n else STEP[w]) * (-1 if w == "left" else 1) for w, n in moves if w in ("left", "right"))
+            tilt = sum((float(n) if n else STEP[w]) * (1 if w == "up" else -1) for w, n in moves if w in ("up", "down"))
+            moved = await turning.by(pan, tilt)
+            said = f"Turned {direction(*moved)}."
+        logger.info(f"👁️ she turns ({said})")
+        seen = await self._look_after_turn(said)
+        return seen
+
+    async def _look_after_turn(self, said: str) -> Seen:
+        frame = await self.feed.next_after(time.monotonic())
+        if frame is None:
+            return Seen(said + " No picture came after that.", [])
+        from app.cameras import CAMERAS
+        await CAMERAS.note_seen("webcam", [frame.jpeg])
+        return Seen(f"{said} What's in front of you now. {self.facing()}", [with_grid(frame.jpeg)], frame)
+
+    async def _look_around(self) -> Seen:
+        turning, t = self.turning, self.tune
+        before = (turning.pan, turning.tilt) if turning.known else None
+        logger.info("👁️ she looks around")
+        await turning.calibrate()
+        tilt = before[1] if before else t["level_tilt"]
+        tiles = []
+        for pan in SWEEP:
+            await turning.to(pan, tilt)
+            frame = await self.feed.next_after(time.monotonic())
+            label = direction(pan, 0) + "".join(f" ({n})" for n, at in self.views.items() if abs(at[0] - pan) <= 30)
+            tiles.append((label, frame.jpeg if frame else b""))
+        home = self.views.get("home", [0.0, 0.0])
+        back = before or (home[0], home[1] + t["level_tilt"])
+        await turning.to(back[0], back[1])
+        picture = await asyncio.to_thread(sheet, tiles)
+        from app.cameras import CAMERAS
+        await CAMERAS.note_seen("webcam", [picture])
+        names = ", ".join(label.split(" (")[0] for label, _ in tiles)
+        return Seen(f"You looked all round the room. Left to right, top row then bottom: {names}. You've turned back "
+                    f"since; turn to one with to = its direction, e.g. 'left 90'. {self.views_text()}", [picture])
+
+    def _view(self, name: str) -> str | None:
+        """A saved view by name, also roughly ("the desk" for "desk")."""
+        name = re.sub(r"^(the|my|his|your)\s+", "", name.strip().lower())
+        if name in self.views:
+            return name
+        close = difflib.get_close_matches(name, list(self.views), n=1, cutoff=0.75)
+        return close[0] if close else None
+
+    def _save_view(self, name: str) -> Seen:
+        name = re.sub(r"^(the|my|his|your)\s+", "", name.strip().lower())[:40]
+        if not name:
+            return Seen("Give the view a name.", [])
+        if not self.turning.known:
+            return Seen("You can't save a view yet: which way you're facing isn't known. Turn to 'home' or look "
+                        "around first, then save it.", [])
+        self.views[name] = [round(self.turning.pan, 1), round(self.turning.tilt - self.tune["level_tilt"], 1)]
+        self._save()
+        logger.info(f"👁️ she saved a view ({len(self.views)} now)")
+        return Seen(f"Saved: {name} is {direction(*self.views[name])}. {self.views_text()}", [])
+
+    def _forget_view(self, name: str) -> Seen:
+        found = self._view(name)
+        if found is None:
+            return Seen(f"There's no saved view called {name}. {self.views_text()}", [])
+        del self.views[found]
+        self._save()
+        return Seen(f"Forgot {found}. {self.views_text()}", [])
+
+    def is_her_look(self, pictures) -> bool:
+        """These pictures (a turn's) are a look of her own: the whole view."""
+        return self._look_picture is not None and any(p is self._look_picture for p in pictures)
+
+    def note_seen_view(self, seen: Seen) -> None:
+        """A look she used her tool for gave her the whole view."""
+        if seen.view is not None:
+            self._saw(seen.view)
+
+    # ----- checking the camera's numbers (the camera page, for Espen and me) -----
+
+    async def measure(self) -> dict:
+        """Turns the camera a little right and back, then a little up and back, and works out
+        from how far the picture moved how many degrees a relative move turns it. Numbers
+        only (no pictures leave this)."""
+        if self.turning is None or not await self.switch_on(now=True):
+            return {"ok": False, "why": "no camera entity, or the switch is off"}
+        async with self._lock:
+            self._until = time.monotonic() + LINGER_S
+            if not await self._open():
+                return {"ok": False, "why": "no picture from the camera"}
+            out: dict = {"ok": True, "tune": dict(self.tune)}
+            for axis, word, back, distance in (("pan", "RIGHT", "LEFT", 0.1), ("tilt", "UP", "DOWN", 0.1)):
+                before = await self.feed.next_after(time.monotonic())
+                t0 = time.monotonic()
+                await self.turning._ptz(move_mode="RelativeMove", **{axis: word}, distance=distance, speed=1.0)
+                await asyncio.sleep(MEASURE_WAIT_S)
+                after = await self.feed.next_after(time.monotonic())
+                await self.turning._ptz(move_mode="RelativeMove", **{axis: back}, distance=distance, speed=1.0)
+                await asyncio.sleep(MEASURE_WAIT_S)
+                if before is None or after is None:
+                    out[axis] = "no pictures"
+                    continue
+                dx, dy = await asyncio.to_thread(shift, before.jpeg, after.jpeg, 320)
+                frac = -dx if axis == "pan" else dy
+                fov = self.tune["h_fov"] if axis == "pan" else self.tune["v_fov"]
+                out[axis] = {"distance": distance, "picture_moved": round(frac, 4),
+                             "degrees": round(frac * fov, 2), "per_unit": round(frac * fov / distance, 1),
+                             "took_s": round(time.monotonic() - t0, 1)}
+            if self.turning is not None:
+                self.turning.pan = self.turning.tilt = None
+            logger.info(f"👁️ measured the camera's turning: {json.dumps({k: v for k, v in out.items() if k != 'tune'})}")
+            return out
+
+    def status(self) -> dict:
+        frame = self.feed.latest()
+        return {"configured": self.configured, "turning": self.turning is not None, "open": self.feed.running,
+                "picture_age_s": round(time.monotonic() - frame.at, 1) if frame else None,
+                "pictures_kept": len(self.feed.frames), "switch": self._switch_state,
+                "person_sensor": self.person, "privacy_switch": self.privacy, "gap_min": self.gap_s / 60,
+                "facing": self.facing(), "views": self.views, "tune": dict(self.tune)}
+
+
+EYES = Eyes()

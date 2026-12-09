@@ -219,6 +219,14 @@ class ActiveMode:
     def available(self) -> bool:
         return self._his is not None and self._voice.known is not None
 
+    @property
+    def free(self) -> bool:
+        """On, and nothing going on: nobody talking, nothing of his waiting or being answered,
+        she isn't talking (her eyes may give her a look of her own then, eyes.py)."""
+        return (self.on and self._his is not None and not self._his.speaking and not self._his.talking
+                and not self._said and self._utterances.empty() and not self._handed_over
+                and not self._her_talking and not self._deaf)
+
     def save_voiceprint(self, sent: dict) -> int:
         """Store his voice prints; how many there are."""
         prints = np.array(sent["prints"], np.float32)

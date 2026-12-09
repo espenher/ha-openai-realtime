@@ -40,6 +40,11 @@ She can watch a film with him (watch_together; see watch_mode.py). While they wa
 turn brings the film's newest notes and pictures, her conversation stays open longer, and
 its cache lasts an hour.
 
+With the room camera set up as her eyes (eyes.py), she has her eyes tool (look, zoom, turn,
+look around, saved views; the room webcam then leaves look_through_camera), and in active
+mode each of her turns comes with what's in front of her, or a line saying nothing has
+changed. Her diary request never does.
+
 Her replies are streamed: each piece of text goes to her voice as Claude writes it
 (Brains.ask(on_text=...), spoken through ha_agent.StreamedReply), so she starts talking
 at her first sentence, and what she says before using a tool ("let me look") is said
@@ -67,6 +72,7 @@ import aiohttp
 
 from app import memory
 from app.cameras import CAMERA_NAMES, CAMERAS
+from app.eyes import EYES, TOOL as EYES_TOOL, TOOL_NAME as EYES_TOOL_NAME
 from app.ha_agent import HA_API, HAConversationAgent, _headers
 from app.pc_link import PC_LINK, WHAT as LOOK_KINDS
 from app.persona import CONFIG as PERSONA
@@ -140,6 +146,19 @@ CAMERA_TOOL = {
         "required": ["camera"],
     },
 }
+# With her eyes set up (eyes.py), the room camera is theirs: this one keeps his phone.
+PHONE_TOOL = {
+    "name": CAMERA_TOOL_NAME,
+    "description": (
+        "Look through Espen's phone camera. You see the picture yourself. It works while he has "
+        "the Lola camera page open in the Home Assistant app, or when he's just sent you a photo: "
+        "for what he's holding up or pointing at when it isn't on his PC screen or in view of "
+        "your eyes. (The room camera is your eyes tool.)"),
+    "input_schema": {
+        "type": "object",
+        "properties": {"camera": {"type": "string", "enum": ["phone"]}},
+    },
+}
 WATCH_TOOL_NAME = "watch_together"
 WATCH_TOOL = {
     "name": WATCH_TOOL_NAME,
@@ -168,6 +187,8 @@ PICTURE_GONE = "(You saw this earlier; the picture itself is no longer in front 
 _ON_TEXT: ContextVar[Callable[[str], Awaitable[None]] | None] = ContextVar("lola_on_text", default=None)
 # Pictures shown to her with this turn's words (Brains.ask(images=...)), e.g. a photo he sent.
 _SHOWN: ContextVar[tuple[bytes, ...]] = ContextVar("lola_shown", default=())
+# This is one of her turns (Brains.ask), not her diary request: in active mode it gets what her eyes see.
+_EYES_TURN: ContextVar[bool] = ContextVar("lola_eyes_turn", default=False)
 
 
 # ---------- her agent's settings (Home Assistant's config folder) ----------
@@ -408,13 +429,14 @@ class ClaudeBrain(HAConversationAgent):
         self._pictures: list[tuple[int, list[dict]]] = []   # (her turn, the tool result's blocks)
         self._turns = 0
         self._tools_key: str | None = None   # her tools as last sent in this conversation
+        self._view_blocks: list[dict] | None = None   # where her last whole view from her eyes is
 
     # ----- one turn -----
 
     async def _send(self, text: str, conversation: str | None) -> dict:
         self.acted = self.spoke = False
         self._first_words = None
-        mark, pictures_mark = len(self._history), len(self._pictures)
+        mark, pictures_mark, view_mark = len(self._history), len(self._pictures), self._view_blocks
         t0 = time.monotonic()
         try:
             settings = (with_brain_options(await asyncio.to_thread(read_agent_settings, PERSONA.second_agent))
@@ -438,16 +460,24 @@ class ClaudeBrain(HAConversationAgent):
                 watching, film, watch_mark = WATCH.for_turn()   # watching a film together: what's new in it
                 if watching:
                     content += [{"type": "text", "text": watching}] + [_image(jpeg) for jpeg in film]
-                if shown or film:
+                seeing, view, eyes_mark = ("", [], None)
+                if _EYES_TURN.get() and not shown:   # active mode: what's in front of her (eyes.py)
+                    seeing, view, eyes_mark = EYES.for_turn(fresh=not self._has_view())
+                if seeing:
+                    content += [{"type": "text", "text": seeing}] + [_image(jpeg) for jpeg in view]
+                if view or (shown and EYES.is_her_look(shown)):   # (the whole view is in this turn)
+                    self._view_blocks = content
+                if shown or film or view:
                     self._pictures.append((self._turns, content))
                 self._history.append({"role": "user", "content": content})
-                speech, used = await self._answer(
-                    tools, ([LOOK_TOOL] if look else []) + [CAMERA_TOOL, WATCH_TOOL] + tools.schemas)
+                speech, used = await self._answer(tools, ([LOOK_TOOL] if look else []) + self._own_tools() + tools.schemas)
                 WATCH.told(watch_mark)
+                EYES.told(eyes_mark)
         except BaseException:
             # A failed or dropped turn leaves no trace, so the next one starts clean.
             del self._history[mark:]
             del self._pictures[pictures_mark:]
+            self._view_blocks = view_mark if mark else None
             self._told = self._told_work = ""   # tell her the situation again next time
             raise
         first = f", first words after {self._first_words - t0:.1f}s" if self._first_words else ""
@@ -466,6 +496,7 @@ class ClaudeBrain(HAConversationAgent):
         self._settings = settings
         self._conversation = f"direct-{uuid.uuid4().hex[:16]}"
         self._history, self._pictures, self._turns, self._tools_key = [], [], 0, None
+        self._view_blocks = None
         WATCH.new_conversation()   # (a new conversation hasn't had the film's notes)
         logger.info(f"🧠✨ direct brain, new conversation: {settings.model} ({_thinking_text(self._args)}), "
                     f"her prompt {len(prompt)} characters, "
@@ -545,7 +576,11 @@ class ClaudeBrain(HAConversationAgent):
             if block.name == LOOK_TOOL_NAME:
                 result["content"] = await self._look(str(arguments.get("what") or "screen"))
             elif block.name == CAMERA_TOOL_NAME:
-                result["content"] = await self._camera(str(arguments.get("camera") or "phone"))
+                camera = str(arguments.get("camera") or "phone")
+                result["content"] = await (self._eyes({"do": "look"}) if camera == "webcam" and EYES.configured
+                                           else self._camera(camera))
+            elif block.name == EYES_TOOL_NAME and EYES.configured:
+                result["content"] = await self._eyes(arguments)
             elif block.name == WATCH_TOOL_NAME:
                 result["content"] = await self._watch(arguments)
             elif tools.has(block.name):
@@ -576,6 +611,27 @@ class ClaudeBrain(HAConversationAgent):
         blocks: list[dict] = [{"type": "text", "text": _camera_caption(look)}] + [_image(jpeg) for jpeg in frames]
         self._pictures.append((self._turns, blocks))
         return blocks
+
+    async def _eyes(self, arguments: dict) -> list[dict] | str:
+        seen = await EYES.use(arguments)
+        if not seen.pictures:
+            return seen.text
+        blocks: list[dict] = [{"type": "text", "text": seen.text}] + [_image(jpeg) for jpeg in seen.pictures]
+        self._pictures.append((self._turns, blocks))
+        if seen.view is not None:   # (the whole view: her next turn needn't bring it again)
+            self._view_blocks = blocks
+            EYES.note_seen_view(seen)
+        return blocks
+
+    def _has_view(self) -> bool:
+        """Her last whole view from her eyes is still in front of her (not left with old pictures)."""
+        return self._view_blocks is not None and any(b.get("type") == "image" for b in self._view_blocks)
+
+    def _own_tools(self) -> list[dict]:
+        """The tools the add-on does itself (not Home Assistant's)."""
+        if EYES.configured:
+            return [PHONE_TOOL, EYES_TOOL, WATCH_TOOL]
+        return [CAMERA_TOOL, WATCH_TOOL]
 
     async def _watch(self, arguments: dict) -> str:
         if arguments.get("action") == "stop":
@@ -670,6 +726,7 @@ class ClaudeBrain(HAConversationAgent):
     async def _end_after_quiet(self, conversation: str | None) -> None:
         _ON_TEXT.set(None)   # her diary entry is never said out loud
         _SHOWN.set(())       # (and the turn's pictures aren't shown again with the diary request)
+        _EYES_TURN.set(False)   # (nor what her eyes see)
         await super()._end_after_quiet(conversation)
 
     async def _model_args(self, settings: AgentSettings) -> dict[str, Any]:
@@ -804,6 +861,7 @@ class Brains:
         if direct:
             self.direct.acted = self.direct.spoke = False
             token, shown = _ON_TEXT.set(on_text), _SHOWN.set(tuple(images or ()))
+            eyes = _EYES_TURN.set(True)
             try:
                 reply = await self.direct.ask(text, context, situation, kind=kind, aside=aside)
                 self._last = self.direct
@@ -821,5 +879,6 @@ class Brains:
             finally:
                 _ON_TEXT.reset(token)
                 _SHOWN.reset(shown)
+                _EYES_TURN.reset(eyes)
         self._last = self.agent
         return await self.agent.ask(text, context, situation, kind=kind, aside=aside)

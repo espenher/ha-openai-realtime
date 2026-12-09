@@ -21,6 +21,7 @@ from app.persona import CONFIG as PERSONA, SECOND as PERSONA_SECOND, STATE as PE
 from app.active_mode import ACTIVE
 from app.pc_link import PC_LINK
 from app.cameras import CAMERAS
+from app.eyes import EYES
 from app.work_status import WORK
 from app.transcribe import PROMPT as TRANSCRIPTION_PROMPT
 from app.avatar import HUB as AVATAR
@@ -928,6 +929,11 @@ class Application:
             await CAMERAS.start()
         except Exception as e:
             logger.warning(f"📷 the camera page could not start: {e!r}")
+        # Her eyes: the room camera, open in active mode (eyes.py).
+        try:
+            await EYES.start()
+        except Exception as e:
+            logger.warning(f"👁️ her eyes could not start: {e!r}")
 
         try:
             # Start the pipeline runner - this will start the WebSocket server

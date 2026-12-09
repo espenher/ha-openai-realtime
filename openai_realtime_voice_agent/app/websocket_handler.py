@@ -27,6 +27,7 @@ from app.avatar import HUB as AVATAR, AvatarTags, AvatarTap
 from app.avatar_body import TOUCH_NOTE_S, avatar_instructions, body_tag_action, describe_activity
 from app.cameras import CAMERAS
 from app.claude_brain import DIRECT, Brains
+from app.eyes import EYES
 from app.ha_agent import MODE as AGENT_MODE, AgentReplies
 from app import memory
 from app.active_mode import ACTIVE, is_quiet
@@ -1012,6 +1013,15 @@ class WebSocketHandler:
             return await _say_unprompted("", wait_s=0, agent_text=text, kind="watch", only_her=True)
 
         WATCH.on_remark = _watch_remark
+
+        async def _eyes_look(text: str, picture: bytes) -> str:
+            """Her eyes caught something between turns in active mode (eyes.py): a turn of her
+            own with the picture, only if she's free right now."""
+            if ha_agent is None or not await DIRECT.wanted():
+                return "direct brain off"
+            return await _say_unprompted("", wait_s=0, agent_text=text, images=[picture], kind="eyes", only_her=True)
+
+        EYES.connect(active=lambda: ACTIVE.on, free=lambda: ACTIVE.free, on_look=_eyes_look)
         MIC_TEST.connect(self._send_phase,
                          lambda: bool(self._websockets) and phase_emitter._current in (None, "idle") and not ACTIVE.on)
 

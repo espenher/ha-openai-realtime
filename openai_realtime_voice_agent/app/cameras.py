@@ -47,6 +47,7 @@ import aiohttp
 from aiohttp import WSMsgType, web
 
 from app import ha_agent
+from app.eyes import EYES
 from app.pc_link import PC_LINK, save_look_files
 from app.watch_mode import CHATTINESS, PLACES, WATCH
 
@@ -104,6 +105,9 @@ class Cameras:
         app.router.add_post("/watch/settings", self._watch_settings_route)
         app.router.add_post("/watch/cut", self._watch_cut_route)
         app.router.add_get("/watch/newest.jpg", self._watch_newest_route)
+        app.router.add_get("/eyes", self._eyes_route)
+        app.router.add_post("/eyes/tune", self._eyes_tune_route)
+        app.router.add_post("/eyes/measure", self._eyes_measure_route)
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
         await web.TCPSite(runner, "0.0.0.0", port).start()
@@ -276,6 +280,22 @@ class Cameras:
         if jpeg is None:
             raise web.HTTPNotFound()
         return web.Response(body=jpeg, content_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    # Her eyes (eyes.py), for checking the camera's numbers: numbers only, never a picture.
+
+    async def _eyes_route(self, request: web.Request) -> web.Response:
+        return web.json_response(EYES.status())
+
+    async def _eyes_tune_route(self, request: web.Request) -> web.Response:
+        """POST /eyes/tune {name: number}: change some of eyes.TUNING."""
+        try:
+            return web.json_response(EYES.set_tune(await request.json()))
+        except (ValueError, TypeError) as e:
+            return web.json_response({"ok": False, "message": str(e)}, status=400)
+
+    async def _eyes_measure_route(self, request: web.Request) -> web.Response:
+        """POST /eyes/measure: turn a little each way, and say how far the picture moved."""
+        return web.json_response(await EYES.measure())
 
     # ---------- what the page is told ----------
 
