@@ -20,12 +20,14 @@ Where the pictures come from
   pictures a second while her eyes are open, the last KEEP_S kept in memory; its full
   stream for one picture when she zooms. A Tapo's ".../stream1" is the full one, and
   ".../stream2" (worked out from it) the small one.
-- Turning goes through Home Assistant's ONVIF integration (onvif.ptz on
-  lola_eyes_entity, else lola_webcam_entity). The camera doesn't say where it points, so the add-on keeps count:
-  before it needs a direction it runs the camera to its left and bottom stops (calibrate),
-  and from there it adds up every turn. Saved views are directions in that count, kept in
-  /data/eyes.json. The numbers for this camera (how far a turn goes, its field of view)
-  are in TUNING, and can be changed in that file ("tune") without a new version.
+- Turning talks ONVIF to the camera itself (onvif_ptz.py, with the stream address's login):
+  it says where it points, and goes straight to a direction. If that can't be reached, it
+  goes through Home Assistant's ONVIF integration (onvif.ptz on lola_eyes_entity, else
+  lola_webcam_entity), which can't say where it points: then the add-on runs it to its
+  stops first (calibrate) and adds up every turn. Saved views are directions, kept in
+  /data/eyes.json. The numbers for this camera (degrees per ONVIF unit, field of view,
+  stream delay) are in TUNING, and can be changed in that file ("tune") without a new
+  version; measure() works them out from how the picture moves.
 
 When she can't see
 - The webcam switch (lola_webcam_switch) is off: her eyes are closed, whatever she asks.
@@ -95,19 +97,22 @@ STEP = {"left": 30.0, "right": 30.0, "up": 15.0, "down": 15.0}   # a turn with n
 
 # This camera's numbers (a Tapo C260; checked against the real one with measure()). Each can
 # be changed in SETTINGS_FILE under "tune".
-# (Tapo C260 datasheet: lens 91.5 x 46.1 degrees, motor 340 x 70. Per unit: a guess until measured.)
+# (Tapo C260 datasheet: lens 91.5 x 46.1 degrees, motor 340 x 70. The rest measured with measure().)
 TUNING = {
     "pan_range": 340.0,        # degrees between its left and right stops
     "tilt_range": 70.0,        # ... its bottom and top stops
     "h_fov": 91.5,             # degrees its picture spans across ...
     "v_fov": 46.1,             # ... and up and down
-    "pan_per_unit": 170.0,     # degrees an ONVIF relative move of distance 1.0 turns it sideways ...
-    "tilt_per_unit": 35.0,     # ... and up or down
-    "deg_per_s": 40.0,         # how fast it turns
+    "x_deg": -175.0,           # degrees right per +1 of its own ONVIF x (measured 2026-12-09: x grows leftwards) ...
+    "y_deg": 33.0,             # ... and up per +1 of its y
+    "lag_s": 0.5,              # how far its stream runs behind where it says it points
+    "pan_per_unit": 172.0,     # through Home Assistant: degrees a relative move of distance 1.0 turns it sideways ...
+    "tilt_per_unit": 33.0,     # ... and up or down
+    "deg_per_s": 1.7,          # how fast those turn it (measured: slowly)
     "settle_s": 1.2,           # after a turn, until a picture is still and sharp
     "stop_s": 7.0,             # turning this long at full speed reaches a stop from anywhere
     "level_tilt": 0.0,         # the tilt (from the middle of its range) that looks straight ahead
-    "pan_sign": 1.0,           # -1: the camera turns left when ONVIF says RIGHT (measure() tells)
+    "pan_sign": -1.0,          # -1: the camera turns left when ONVIF says RIGHT (the C260 does)
     "tilt_sign": 1.0,          # -1: ... down when it says UP
 }
 SWEEP = (-150.0, -90.0, -30.0, 30.0, 90.0, 150.0)   # look around: these directions, 3 x 2
@@ -461,21 +466,91 @@ async def full_picture(url: str) -> bytes | None:
 # ---------- turning ----------
 
 class Turning:
-    """The camera's motor, through Home Assistant's ONVIF integration. Directions are
-    degrees from the middle of its range (pan: left is negative; tilt: up is positive), and
-    None until calibrate() has found its stops."""
+    """The camera's motor. Directions are degrees from the middle of its range (pan: right is
+    positive; tilt: up is positive).
+    - Best: the camera's own ONVIF (onvif_ptz.Camera). It says where it points and goes
+      straight to a direction: x_deg / y_deg are degrees per unit of its own x / y (negative
+      when x grows to the left), lag_s how far the stream runs behind where it says it points.
+    - Else Home Assistant's onvif.ptz on the camera entity, which only sends moves: the
+      add-on keeps count from the stops (calibrate), with pan_per_unit, pan_sign, etc."""
 
-    def __init__(self, entity: str, tune: dict) -> None:
+    def __init__(self, entity: str, tune: dict, cam: onvif_ptz.Camera | None = None) -> None:
         self.entity = entity
         self.tune = tune
+        self.cam = cam
         self.pan: float | None = None
         self.tilt: float | None = None
+        self._tried = -1e9
 
     @property
     def known(self) -> bool:
         return self.pan is not None and self.tilt is not None
 
+    @property
+    def by_camera(self) -> bool:
+        return self.cam is not None and self.cam.ready
+
+    async def direct(self) -> bool:
+        """The camera's own ONVIF can be used (tried again at most every minute)."""
+        if self.cam is None:
+            return False
+        if not self.cam.ready and time.monotonic() - self._tried > 60:
+            self._tried = time.monotonic()
+            if await self.cam.connect():
+                logger.info("👁️ turning through the camera's own ONVIF (it says where it points)")
+            else:
+                logger.warning(f"👁️ the camera's own ONVIF: {self.cam.problem}"
+                               + ("; turning through Home Assistant instead" if self.entity else ""))
+        return self.cam.ready
+
+    async def refresh(self) -> bool:
+        """Where it points, asked of the camera (when it can say). True when known."""
+        if not await self.direct():
+            return self.known
+        try:
+            status = await self.cam.status()
+        except onvif_ptz.OnvifError as e:
+            logger.warning(f"👁️ couldn't ask the camera where it points: {e}")
+            return self.known
+        if "x" in status:
+            self.pan, self.tilt = status["x"] * self.tune["x_deg"], status["y"] * self.tune["y_deg"]
+        return self.known
+
+    def _limits(self) -> tuple[float, float]:
+        t = self.tune
+        if self.by_camera:
+            return abs(t["x_deg"]), abs(t["y_deg"])
+        return t["pan_range"] / 2, t["tilt_range"] / 2
+
+    async def _go(self, pan: float, tilt: float) -> None:
+        """Straight there (the camera's own ONVIF), and wait until it's there: by where it says
+        it points, since its "moving" isn't to be trusted (a C260 always says no). It starts
+        a few seconds after being told, then turns fast. Then lag_s for the stream."""
+        t = self.tune
+        x = max(-1.0, min(1.0, pan / t["x_deg"]))
+        y = max(-1.0, min(1.0, tilt / t["y_deg"]))
+        await self.cam.absolute(x, y)
+        start = time.monotonic()
+        last, last_change, changed = None, start, False
+        while time.monotonic() - start < 12:
+            status = await self.cam.status()
+            at = (status.get("x", x), status.get("y", y))
+            if abs(at[0] - x) < 0.01 and abs(at[1] - y) < 0.02:
+                break
+            if last is not None and (abs(at[0] - last[0]) > 0.002 or abs(at[1] - last[1]) > 0.002):
+                changed, last_change = True, time.monotonic()
+            last = at
+            if changed and time.monotonic() - last_change > 1.0:
+                break   # (stopped short of it: the end of its range)
+            if not changed and time.monotonic() - start > 7:
+                break   # (it isn't going anywhere)
+            await asyncio.sleep(0.3)
+        await self.refresh()
+        await asyncio.sleep(t["lag_s"] + t["settle_s"])
+
     async def _ptz(self, **data) -> None:
+        if not self.entity:
+            raise RuntimeError(f"the camera can't be turned ({self.cam.problem if self.cam else 'no camera entity'})")
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as http:
             async with http.post(f"{ha_agent.HA_API}/services/onvif/ptz", json={"entity_id": self.entity, **data},
                                  headers=ha_agent._headers()) as r:
@@ -490,7 +565,10 @@ class Turning:
         return ("RIGHT" if positive else "LEFT") if axis == "pan" else ("UP" if positive else "DOWN")
 
     async def calibrate(self) -> None:
-        """Run it to its left and bottom stops: from there, where it points is known."""
+        """Where it points known again: asked of the camera, or else by running it to its left
+        and bottom stops."""
+        if await self.direct() and await self.refresh():
+            return
         t = self.tune
         for _ in range(max(1, round(t["stop_s"]))):   # (Home Assistant's continuous moves last at most 1 s)
             await self._ptz(move_mode="ContinuousMove", pan=self.word("pan", False), tilt=self.word("tilt", False),
@@ -500,12 +578,19 @@ class Turning:
         logger.info("👁️ the camera found its stops (where it points is known again)")
 
     async def by(self, pan: float, tilt: float) -> tuple[float, float]:
-        """Turn by these many degrees (kept within its stops, when they're known). Returns
-        how far it really turned."""
+        """Turn by these many degrees (kept within its range, when where it points is known).
+        Returns how far it really turned."""
         t = self.tune
+        if await self.direct() and await self.refresh():
+            pan_limit, tilt_limit = self._limits()
+            start = (self.pan, self.tilt)
+            await self._go(min(max(self.pan + pan, -pan_limit), pan_limit),
+                           min(max(self.tilt + tilt, -tilt_limit), tilt_limit))
+            return self.pan - start[0], self.tilt - start[1]
         if self.known:
-            pan = min(max(self.pan + pan, -t["pan_range"] / 2), t["pan_range"] / 2) - self.pan
-            tilt = min(max(self.tilt + tilt, -t["tilt_range"] / 2), t["tilt_range"] / 2) - self.tilt
+            pan_limit, tilt_limit = self._limits()
+            pan = min(max(self.pan + pan, -pan_limit), pan_limit) - self.pan
+            tilt = min(max(self.tilt + tilt, -tilt_limit), tilt_limit) - self.tilt
         for degrees, per_unit, axis in ((pan, t["pan_per_unit"], "pan"), (tilt, t["tilt_per_unit"], "tilt")):
             if abs(degrees) < 1:
                 continue
@@ -522,6 +607,10 @@ class Turning:
         return pan, tilt
 
     async def to(self, pan: float, tilt: float) -> None:
+        if await self.direct():
+            pan_limit, tilt_limit = self._limits()
+            await self._go(min(max(pan, -pan_limit), pan_limit), min(max(tilt, -tilt_limit), tilt_limit))
+            return
         if not self.known:
             await self.calibrate()
         await self.by(pan - self.pan, tilt - self.tilt)
@@ -548,8 +637,8 @@ class Eyes:
         self.tune = TUNING | {k: float(v) for k, v in (self.settings.get("tune") or {}).items() if k in TUNING}
         self.views: dict[str, list[float]] = dict(self.settings.get("views") or {})
         self.feed = Feed(self.small_url)
-        self.turning = Turning(self.entity, self.tune) if self.entity else None
         self.cam = onvif_ptz.Camera(self.rtsp) if self.rtsp else None   # (its own ONVIF, for where it points)
+        self.turning = Turning(self.entity, self.tune, self.cam) if (self.entity or self.cam) else None
         self.on_look: Callable[[str, bytes], Awaitable[str]] | None = None
         self._active: Callable[[], bool] = lambda: False
         self._free: Callable[[], bool] = lambda: False
@@ -582,9 +671,13 @@ class Eyes:
             if self.rtsp and np is None:
                 logger.warning("👁️ her eyes need numpy and Pillow, which aren't here")
             return
-        if self.turning is not None and not self.person:
+        if self.entity and not self.person:
             self.person = await self._find_person_sensor()
-        logger.info(f"👁️ her eyes: the camera's stream{' and ' + self.entity + ' to turn' if self.turning else ' (no camera entity, so no turning)'}"
+        if self.turning is not None:
+            await self.turning.refresh()
+        by = ("the camera's own ONVIF to turn" if self.turning is not None and self.turning.by_camera
+              else f"{self.entity} to turn" if self.entity else "no turning")
+        logger.info(f"👁️ her eyes: the camera's stream and {by}"
                     f"; switch {self.switch}; looks of her own at most every {self.gap_s / 60:g} min"
                     + (f", when {self.person} sees somebody" if self.person else ", when the picture changes a lot")
                     + (f"; lens hidden by {self.privacy}" if self.privacy else ""))
@@ -810,19 +903,28 @@ class Eyes:
             return Seen("Your eyes can't turn: the add-on doesn't know the camera's entity.", [])
         async with self._lock:
             self._until = time.monotonic() + LINGER_S
-            if do == "save_view":
-                return self._save_view(str(arguments.get("name") or ""))
-            if do == "forget_view":
-                return self._forget_view(str(arguments.get("name") or ""))
-            if not await self._open():
-                return Seen("Your eyes didn't open: no picture came from the camera.", [])
-            if do == "zoom":
-                return await self._zoom(str(arguments.get("at") or ""))
-            if do == "turn":
-                return await self._turn(str(arguments.get("to") or ""), str(arguments.get("at") or ""))
-            if do == "look_around":
-                return await self._look_around()
-            return await self._look()
+            try:
+                return await self._use(do, arguments)
+            except (onvif_ptz.OnvifError, RuntimeError, aiohttp.ClientError, asyncio.TimeoutError) as e:
+                logger.warning(f"👁️ her eyes couldn't {do}: {onvif_ptz.redact(str(e))}")
+                return Seen(f"Your eyes couldn't do that just now ({onvif_ptz.redact(str(e))[:160]}).", [])
+
+    async def _use(self, do: str, arguments: dict) -> Seen:
+        if self.turning is not None:
+            await self.turning.refresh()   # (where it points, if the camera can say)
+        if do == "save_view":
+            return self._save_view(str(arguments.get("name") or ""))
+        if do == "forget_view":
+            return self._forget_view(str(arguments.get("name") or ""))
+        if not await self._open():
+            return Seen("Your eyes didn't open: no picture came from the camera.", [])
+        if do == "zoom":
+            return await self._zoom(str(arguments.get("at") or ""))
+        if do == "turn":
+            return await self._turn(str(arguments.get("to") or ""), str(arguments.get("at") or ""))
+        if do == "look_around":
+            return await self._look_around()
+        return await self._look()
 
     async def _open(self) -> bool:
         """The stream on (and the lens out) for a look; True once a picture has come."""
@@ -1071,7 +1173,12 @@ class Eyes:
 
     def status(self) -> dict:
         frame = self.feed.latest()
-        return {"configured": self.configured, "turning": self.turning is not None, "open": self.feed.running,
+        turning = self.turning
+        return {"configured": self.configured, "turning": turning is not None,
+                "turning_by": None if turning is None else "camera" if turning.by_camera else "home assistant" if self.entity else None,
+                "pan": None if turning is None or turning.pan is None else round(turning.pan, 1),
+                "tilt": None if turning is None or turning.tilt is None else round(turning.tilt, 1),
+                "open": self.feed.running,
                 "picture_age_s": round(time.monotonic() - frame.at, 1) if frame else None,
                 "pictures_kept": len(self.feed.frames), "switch": self._switch_state,
                 "person_sensor": self.person, "privacy_switch": self.privacy, "gap_min": self.gap_s / 60,
