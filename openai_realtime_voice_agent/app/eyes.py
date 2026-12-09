@@ -55,7 +55,7 @@ from typing import Awaitable, Callable
 
 import aiohttp
 
-from app import ha_agent
+from app import ha_agent, onvif_ptz
 
 try:
     import numpy as np
@@ -492,8 +492,9 @@ class Turning:
     async def calibrate(self) -> None:
         """Run it to its left and bottom stops: from there, where it points is known."""
         t = self.tune
-        await self._ptz(move_mode="ContinuousMove", pan=self.word("pan", False), tilt=self.word("tilt", False),
-                        speed=1.0, continuous_duration=t["stop_s"])
+        for _ in range(max(1, round(t["stop_s"]))):   # (Home Assistant's continuous moves last at most 1 s)
+            await self._ptz(move_mode="ContinuousMove", pan=self.word("pan", False), tilt=self.word("tilt", False),
+                            speed=1.0, continuous_duration=1.0)
         await asyncio.sleep(0.5)
         self.pan, self.tilt = -t["pan_range"] / 2, -t["tilt_range"] / 2
         logger.info("👁️ the camera found its stops (where it points is known again)")
@@ -548,6 +549,7 @@ class Eyes:
         self.views: dict[str, list[float]] = dict(self.settings.get("views") or {})
         self.feed = Feed(self.small_url)
         self.turning = Turning(self.entity, self.tune) if self.entity else None
+        self.cam = onvif_ptz.Camera(self.rtsp) if self.rtsp else None   # (its own ONVIF, for where it points)
         self.on_look: Callable[[str, bytes], Awaitable[str]] | None = None
         self._active: Callable[[], bool] = lambda: False
         self._free: Callable[[], bool] = lambda: False
@@ -960,74 +962,112 @@ class Eyes:
     async def measure(self, opts: dict | None = None) -> dict:
         """Turns the camera a little right and back, then a little up and back, and works out
         from how far the picture moved how far a move turns it. Numbers only (no pictures
-        leave this). opts: axis (pan|tilt, else both), mode (relative: distance; continuous:
-        speed and seconds), wait (seconds of pictures after each move, 1-20), back (false:
-        stay there). Words are ONVIF's own, not pan_sign's: degrees come out negative when
-        the camera has them the other way round. The turn is followed picture by picture
-        (frame-to-frame shifts added up), so big turns and slow motors are measured too."""
+        leave this). opts:
+          axis: pan | tilt (else both)
+          mode: relative (distance, through Home Assistant), continuous (speed, seconds up to
+                1, through Home Assistant), direct (distance, a relative move sent to the
+                camera itself), absolute (x, y: go there, sent to the camera itself)
+          wait: seconds of pictures after each move (1-20); back: false = stay there.
+        Words are ONVIF's own, not pan_sign's: degrees come out negative when the camera has
+        them the other way round. The turn is followed picture by picture (frame-to-frame
+        shifts added up), so big turns and slow motors are measured too."""
         opts = opts or {}
         if self.turning is None or not await self.switch_on(now=True):
             return {"ok": False, "why": "no camera entity, or the switch is off"}
         axes = [opts["axis"]] if opts.get("axis") in ("pan", "tilt") else ["pan", "tilt"]
-        continuous = opts.get("mode") == "continuous"
+        mode = str(opts.get("mode") or "relative")
         distance = min(1.0, max(0.01, float(opts.get("distance", 0.1))))
         speed = min(1.0, max(0.05, float(opts.get("speed", 0.5))))
-        seconds = min(3.0, max(0.1, float(opts.get("seconds", 0.5))))
+        seconds = min(1.0, max(0.1, float(opts.get("seconds", 0.5))))   # (Home Assistant's limit)
         wait = min(20.0, max(1.0, float(opts.get("wait", 8))))
-        move = ({"move_mode": "ContinuousMove", "speed": speed, "continuous_duration": seconds} if continuous
-                else {"move_mode": "RelativeMove", "distance": distance, "speed": 1.0})
+        cam = self.cam
+        if mode in ("direct", "absolute") and (cam is None or not (cam.ready or await cam.connect())):
+            return {"ok": False, "why": "the camera's own ONVIF: " + (cam.problem if cam else "no stream address")}
         async with self._lock:
             self._until = time.monotonic() + LINGER_S
             if not await self._open():
                 return {"ok": False, "why": "no picture from the camera"}
-            out: dict = {"ok": True, "move": move, "tune": dict(self.tune)}
+            out: dict = {"ok": True, "mode": mode, "tune": dict(self.tune)}
+            if mode in ("direct", "absolute"):
+                out["position_before"] = await cam.status()
             for axis in axes:
                 word, back = ("RIGHT", "LEFT") if axis == "pan" else ("UP", "DOWN")
-                there = await self._track(axis, move | {axis: word}, wait)
+                if mode == "absolute":
+                    start = out["position_before"]
+                    x, y = float(opts.get("x", 0.0)), float(opts.get("y", 0.0))
+                    go, come_back = (lambda: cam.absolute(x, y)), (lambda: cam.absolute(start["x"], start["y"]))
+                elif mode == "direct":
+                    dx, dy = (distance, 0.0) if axis == "pan" else (0.0, distance)
+                    go, come_back = (lambda: cam.relative(dx, dy)), (lambda: cam.relative(-dx, -dy))
+                else:
+                    move = ({"move_mode": "ContinuousMove", "speed": speed, "continuous_duration": seconds}
+                            if mode == "continuous" else {"move_mode": "RelativeMove", "distance": distance, "speed": 1.0})
+                    go = lambda move=move, word=word, axis=axis: self.turning._ptz(**move, **{axis: word})   # noqa: E731
+                    come_back = lambda move=move, back=back, axis=axis: self.turning._ptz(**move, **{axis: back})   # noqa: E731
+                there = await self._track(axis, go, wait)
                 if there is None:
                     out[axis] = "no pictures"
                     continue
-                if continuous:
+                if mode == "continuous":
                     there["deg_per_s_at_speed"] = round(there["degrees"] / seconds, 1)
-                else:
+                elif mode in ("relative", "direct"):
                     there["per_unit"] = round(there["degrees"] / distance, 1)
+                if mode in ("direct", "absolute"):
+                    there["position_after"] = await cam.status()
                 if opts.get("back", True) is not False:
-                    home = await self._track(axis, move | {axis: back}, wait)
+                    home = await self._track(axis, come_back, wait)
                     there["back_degrees"] = home["degrees"] if home else None
                 out[axis] = there
+                if mode == "absolute":
+                    break   # (one move does both)
             if self.turning is not None:
                 self.turning.pan = self.turning.tilt = None
             logger.info(f"👁️ measured the camera's turning: {json.dumps({k: v for k, v in out.items() if k != 'tune'})}")
             return out
 
-    async def _track(self, axis: str, move: dict, wait: float) -> dict | None:
+    async def _track(self, axis: str, send: Callable[[], Awaitable], wait: float) -> dict | None:
         """Send one move and follow the picture for `wait` seconds: how far it turned (degrees
         right or up, by the picture), when it began and stopped moving, picture by picture."""
-        fov = self.tune["h_fov"] if axis == "pan" else self.tune["v_fov"]
+        fovs = {"pan": self.tune["h_fov"], "tilt": self.tune["v_fov"]}
         prev = await self.feed.next_after(time.monotonic())
         if prev is None:
             return None
         first, t0 = prev, time.monotonic()
-        await self.turning._ptz(**move)
-        total = other = 0.0
+        await send()
+        moved = {"pan": 0.0, "tilt": 0.0}
         series, weakest = [], 99.0
         while time.monotonic() - t0 < wait:
             frame = await self.feed.next_after(prev.at)
             if frame is None:
                 break
             dx, dy, peak = await asyncio.to_thread(shift, prev.jpeg, frame.jpeg, 320, True)
-            step = (-dx if axis == "pan" else dy) * fov
-            total += step
-            other += (dy if axis == "pan" else -dx)
+            moved["pan"] -= dx * fovs["pan"]
+            moved["tilt"] += dy * fovs["tilt"]
             weakest = min(weakest, peak)
-            series.append((round(frame.at - t0, 1), round(total, 1)))
+            series.append((round(frame.at - t0, 1), round(moved[axis], 1)))
             prev = frame
         moving = [t for (t, d), (_, d0) in zip(series, [(0.0, 0.0)] + series) if abs(d - d0) >= 0.4]
         direct = await asyncio.to_thread(shift, first.jpeg, prev.jpeg, 320, True)
-        return {"degrees": round(total, 1), "other_axis": round(other, 3), "weakest_match": round(weakest, 1),
+        other = "tilt" if axis == "pan" else "pan"
+        return {"degrees": round(moved[axis], 1), "other_degrees": round(moved[other], 1), "weakest_match": round(weakest, 1),
                 "moving_from_s": moving[0] if moving else None, "still_from_s": moving[-1] if moving else None,
-                "direct_check_deg": round((-direct[0] if axis == "pan" else direct[1]) * fov, 1),
+                "direct_check_deg": round((-direct[0] * fovs["pan"]) if axis == "pan" else direct[1] * fovs["tilt"], 1),
                 "series": series[::2]}
+
+    async def onvif_check(self) -> dict:
+        """The camera's own ONVIF: can it be reached, and where does it say it points.
+        Numbers only."""
+        if self.cam is None:
+            return {"ok": False, "why": "no stream address"}
+        if not self.cam.ready:
+            await self.cam.connect()
+        out: dict = {"ok": self.cam.ready, **self.cam.describe()}
+        if self.cam.ready:
+            try:
+                out["position"] = await self.cam.status()
+            except onvif_ptz.OnvifError as e:
+                out["ok"], out["position_problem"] = False, str(e)
+        return out
 
     def status(self) -> dict:
         frame = self.feed.latest()

@@ -108,6 +108,7 @@ class Cameras:
         app.router.add_get("/eyes", self._eyes_route)
         app.router.add_post("/eyes/tune", self._eyes_tune_route)
         app.router.add_post("/eyes/measure", self._eyes_measure_route)
+        app.router.add_get("/eyes/onvif", self._eyes_onvif_route)
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
         await web.TCPSite(runner, "0.0.0.0", port).start()
@@ -301,6 +302,10 @@ class Cameras:
         except ValueError:
             opts = {}
         return web.json_response(await EYES.measure(opts if isinstance(opts, dict) else {}))
+
+    async def _eyes_onvif_route(self, request: web.Request) -> web.Response:
+        """GET /eyes/onvif: can the camera's own ONVIF be reached, and where it says it points."""
+        return web.json_response(await EYES.onvif_check())
 
     # ---------- what the page is told ----------
 
