@@ -93,7 +93,7 @@ if bashio::config.has_value 'second_persona_instructions'; then
     SECOND_PERSONA_INSTRUCTIONS=$(bashio::config 'second_persona_instructions')
     export SECOND_PERSONA_INSTRUCTIONS
 fi
-for opt in second_persona_agent second_persona_agent_switch second_persona_model second_persona_switch lola_brain_api_key lola_brain_switch lola_brain_model lola_brain_effort lola_webcam_entity lola_webcam_switch lola_eyes_rtsp lola_eyes_gap_minutes lola_eyes_privacy_switch lola_eyes_person_sensor; do
+for opt in second_persona_agent second_persona_agent_switch second_persona_model second_persona_switch lola_brain_api_key lola_brain_switch lola_brain_model lola_brain_effort lola_webcam_entity lola_webcam_switch lola_eyes_rtsp lola_eyes_entity lola_eyes_gap_minutes lola_eyes_privacy_switch lola_eyes_person_sensor; do
     if bashio::config.has_value "$opt"; then
         export "${opt^^}=$(bashio::config "$opt")"
     fi

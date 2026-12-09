@@ -21,7 +21,7 @@ Where the pictures come from
   stream for one picture when she zooms. A Tapo's ".../stream1" is the full one, and
   ".../stream2" (worked out from it) the small one.
 - Turning goes through Home Assistant's ONVIF integration (onvif.ptz on
-  lola_webcam_entity). The camera doesn't say where it points, so the add-on keeps count:
+  lola_eyes_entity, else lola_webcam_entity). The camera doesn't say where it points, so the add-on keeps count:
   before it needs a direction it runs the camera to its left and bottom stops (calibrate),
   and from there it adds up every turn. Saved views are directions in that count, kept in
   /data/eyes.json. The numbers for this camera (how far a turn goes, its field of view)
@@ -515,7 +515,8 @@ class Turning:
 class Eyes:
     def __init__(self) -> None:
         self.rtsp = os.environ.get("LOLA_EYES_RTSP", "").strip()
-        self.entity = os.environ.get("LOLA_WEBCAM_ENTITY", "").strip()
+        self.entity = (os.environ.get("LOLA_EYES_ENTITY", "").strip()   # (its own, so the webcam option can stay
+                       or os.environ.get("LOLA_WEBCAM_ENTITY", "").strip())   # the USB webcam for watching TV)
         self.switch = os.environ.get("LOLA_WEBCAM_SWITCH", "").strip() or "input_boolean.lola_webcam"
         self.privacy = os.environ.get("LOLA_EYES_PRIVACY_SWITCH", "").strip()
         self.person = os.environ.get("LOLA_EYES_PERSON_SENSOR", "").strip()

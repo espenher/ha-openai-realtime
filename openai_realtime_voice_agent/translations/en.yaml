@@ -294,7 +294,14 @@ configuration:
       The room camera's own video, for her eyes, with the camera account's
       login in it, e.g. rtsp://user:password@192.168.68.60:554/stream1 (a
       Tapo's full stream; the small one is worked out from it). Empty = no
-      eyes. Turning uses the webcam entity above (its ONVIF integration).
+      eyes.
+  lola_eyes_entity:
+    name: "👥 Persona · Eyes: camera entity (to turn)"
+    description: >-
+      The room camera's entity from Home Assistant's ONVIF integration
+      (e.g. camera.tapo_c260_mainstream): how she turns it. Leave the
+      room webcam entity above empty to keep the USB webcam for watching
+      TV. Empty = the room webcam entity, if that's set.
   lola_eyes_gap_minutes:
     name: "👥 Persona · Eyes: looks of her own, at most every"
     description: >-
