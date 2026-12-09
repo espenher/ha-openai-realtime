@@ -294,8 +294,13 @@ class Cameras:
             return web.json_response({"ok": False, "message": str(e)}, status=400)
 
     async def _eyes_measure_route(self, request: web.Request) -> web.Response:
-        """POST /eyes/measure: turn a little each way, and say how far the picture moved."""
-        return web.json_response(await EYES.measure())
+        """POST /eyes/measure {axis?, mode?, distance?, speed?, seconds?, back?}: turn a little
+        each way, and say how far the picture moved (eyes.Eyes.measure)."""
+        try:
+            opts = await request.json() if request.can_read_body else {}
+        except ValueError:
+            opts = {}
+        return web.json_response(await EYES.measure(opts if isinstance(opts, dict) else {}))
 
     # ---------- what the page is told ----------
 

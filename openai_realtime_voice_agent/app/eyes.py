@@ -107,6 +107,8 @@ TUNING = {
     "settle_s": 1.2,           # after a turn, until a picture is still and sharp
     "stop_s": 7.0,             # turning this long at full speed reaches a stop from anywhere
     "level_tilt": 0.0,         # the tilt (from the middle of its range) that looks straight ahead
+    "pan_sign": 1.0,           # -1: the camera turns left when ONVIF says RIGHT (measure() tells)
+    "tilt_sign": 1.0,          # -1: ... down when it says UP
 }
 SWEEP = (-150.0, -90.0, -30.0, 30.0, 90.0, 150.0)   # look around: these directions, 3 x 2
 
@@ -182,9 +184,10 @@ def change(a, b) -> float:
     return float(np.mean(np.abs(a - b))) / 1.13
 
 
-def shift(a: bytes, b: bytes, width: int = 160) -> tuple[float, float]:
+def shift(a: bytes, b: bytes, width: int = 160, with_peak: bool = False):
     """How far the picture moved from a to b, as fractions of its width and height (phase
-    correlation; positive: things moved right / down, i.e. the camera turned left / up)."""
+    correlation; positive: things moved right / down, i.e. the camera turned left / up).
+    with_peak: also how clear the match was (about 10+ is clear, under 5 doubtful)."""
     def grey(jpeg):
         image = Image.open(io.BytesIO(jpeg)).convert("L")
         image = image.resize((width, round(width * image.height / image.width)))
@@ -200,6 +203,8 @@ def shift(a: bytes, b: bytes, width: int = 160) -> tuple[float, float]:
         y -= h
     if x > w // 2:
         x -= w
+    if with_peak:
+        return x / w, y / h, float(corr.max() / (corr.std() + 1e-12))
     return x / w, y / h
 
 
@@ -477,10 +482,18 @@ class Turning:
                 if r.status >= 300:
                     raise RuntimeError(f"Home Assistant wouldn't turn the camera (HTTP {r.status})")
 
+    def word(self, axis: str, positive: bool) -> str:
+        """The ONVIF word that turns it right (pan) or up (tilt) when positive, as this camera
+        has them (pan_sign, tilt_sign)."""
+        if self.tune[f"{axis}_sign"] < 0:
+            positive = not positive
+        return ("RIGHT" if positive else "LEFT") if axis == "pan" else ("UP" if positive else "DOWN")
+
     async def calibrate(self) -> None:
         """Run it to its left and bottom stops: from there, where it points is known."""
         t = self.tune
-        await self._ptz(move_mode="ContinuousMove", pan="LEFT", tilt="DOWN", speed=1.0, continuous_duration=t["stop_s"])
+        await self._ptz(move_mode="ContinuousMove", pan=self.word("pan", False), tilt=self.word("tilt", False),
+                        speed=1.0, continuous_duration=t["stop_s"])
         await asyncio.sleep(0.5)
         self.pan, self.tilt = -t["pan_range"] / 2, -t["tilt_range"] / 2
         logger.info("👁️ the camera found its stops (where it points is known again)")
@@ -492,13 +505,16 @@ class Turning:
         if self.known:
             pan = min(max(self.pan + pan, -t["pan_range"] / 2), t["pan_range"] / 2) - self.pan
             tilt = min(max(self.tilt + tilt, -t["tilt_range"] / 2), t["tilt_range"] / 2) - self.tilt
-        for degrees, per_unit, axis, word in ((pan, t["pan_per_unit"], "pan", ("LEFT", "RIGHT")),
-                                              (tilt, t["tilt_per_unit"], "tilt", ("DOWN", "UP"))):
+        for degrees, per_unit, axis in ((pan, t["pan_per_unit"], "pan"), (tilt, t["tilt_per_unit"], "tilt")):
             if abs(degrees) < 1:
                 continue
-            distance = min(1.0, abs(degrees) / per_unit)
-            await self._ptz(move_mode="RelativeMove", **{axis: word[degrees > 0]}, distance=round(distance, 4), speed=1.0)
-            await asyncio.sleep(abs(degrees) / t["deg_per_s"])
+            units = abs(degrees) / per_unit
+            while units > 0.001:   # (one relative move goes at most distance 1.0)
+                step = min(1.0, units)
+                await self._ptz(move_mode="RelativeMove", **{axis: self.word(axis, degrees > 0)},
+                                distance=round(step, 4), speed=1.0)
+                await asyncio.sleep(step * per_unit / t["deg_per_s"])
+                units -= step
         if self.known:
             self.pan, self.tilt = self.pan + pan, self.tilt + tilt
         await asyncio.sleep(t["settle_s"])
@@ -941,34 +957,50 @@ class Eyes:
 
     # ----- checking the camera's numbers (the camera page, for Espen and me) -----
 
-    async def measure(self) -> dict:
+    async def measure(self, opts: dict | None = None) -> dict:
         """Turns the camera a little right and back, then a little up and back, and works out
-        from how far the picture moved how many degrees a relative move turns it. Numbers
-        only (no pictures leave this)."""
+        from how far the picture moved how far a move turns it. Numbers only (no pictures
+        leave this). opts: axis (pan|tilt, else both), mode (relative: distance; continuous:
+        speed and seconds), back (false: stay there). Words are ONVIF's own, not pan_sign's:
+        degrees come out negative when the camera has them the other way round."""
+        opts = opts or {}
         if self.turning is None or not await self.switch_on(now=True):
             return {"ok": False, "why": "no camera entity, or the switch is off"}
+        axes = [opts["axis"]] if opts.get("axis") in ("pan", "tilt") else ["pan", "tilt"]
+        continuous = opts.get("mode") == "continuous"
+        distance = min(1.0, max(0.01, float(opts.get("distance", 0.1))))
+        speed = min(1.0, max(0.05, float(opts.get("speed", 0.5))))
+        seconds = min(3.0, max(0.1, float(opts.get("seconds", 0.5))))
+        move = ({"move_mode": "ContinuousMove", "speed": speed, "continuous_duration": seconds} if continuous
+                else {"move_mode": "RelativeMove", "distance": distance, "speed": 1.0})
         async with self._lock:
             self._until = time.monotonic() + LINGER_S
             if not await self._open():
                 return {"ok": False, "why": "no picture from the camera"}
-            out: dict = {"ok": True, "tune": dict(self.tune)}
-            for axis, word, back, distance in (("pan", "RIGHT", "LEFT", 0.1), ("tilt", "UP", "DOWN", 0.1)):
+            out: dict = {"ok": True, "move": move, "tune": dict(self.tune)}
+            for axis in axes:
+                word, back = ("RIGHT", "LEFT") if axis == "pan" else ("UP", "DOWN")
                 before = await self.feed.next_after(time.monotonic())
                 t0 = time.monotonic()
-                await self.turning._ptz(move_mode="RelativeMove", **{axis: word}, distance=distance, speed=1.0)
+                await self.turning._ptz(**move, **{axis: word})
                 await asyncio.sleep(MEASURE_WAIT_S)
                 after = await self.feed.next_after(time.monotonic())
-                await self.turning._ptz(move_mode="RelativeMove", **{axis: back}, distance=distance, speed=1.0)
-                await asyncio.sleep(MEASURE_WAIT_S)
+                if opts.get("back", True) is not False:
+                    await self.turning._ptz(**move, **{axis: back})
+                    await asyncio.sleep(MEASURE_WAIT_S)
                 if before is None or after is None:
                     out[axis] = "no pictures"
                     continue
-                dx, dy = await asyncio.to_thread(shift, before.jpeg, after.jpeg, 320)
+                dx, dy, peak = await asyncio.to_thread(shift, before.jpeg, after.jpeg, 320, True)
                 frac = -dx if axis == "pan" else dy
                 fov = self.tune["h_fov"] if axis == "pan" else self.tune["v_fov"]
-                out[axis] = {"distance": distance, "picture_moved": round(frac, 4),
-                             "degrees": round(frac * fov, 2), "per_unit": round(frac * fov / distance, 1),
-                             "took_s": round(time.monotonic() - t0, 1)}
+                found = {"picture_moved": round(frac, 4), "other_axis": round(dy if axis == "pan" else -dx, 4),
+                         "match": round(peak, 1), "degrees": round(frac * fov, 2), "took_s": round(time.monotonic() - t0, 1)}
+                if continuous:
+                    found["deg_per_s_at_speed"] = round(frac * fov / seconds, 1)
+                else:
+                    found["per_unit"] = round(frac * fov / distance, 1)
+                out[axis] = found
             if self.turning is not None:
                 self.turning.pan = self.turning.tilt = None
             logger.info(f"👁️ measured the camera's turning: {json.dumps({k: v for k, v in out.items() if k != 'tune'})}")
