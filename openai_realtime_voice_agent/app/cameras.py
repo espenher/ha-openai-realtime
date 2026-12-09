@@ -14,8 +14,9 @@ Phone
   looks through the phone.
 
 Webcam (the room webcam)
-- From a camera entity in Home Assistant (option lola_webcam_entity: any camera
-  integration), else from a USB webcam on his PC (LolaPC wakes it for one picture).
+- With her eyes set up (eyes.py: the room camera), that's the room camera; else from a
+  camera entity in Home Assistant (option lola_webcam_entity: any camera integration), else
+  from a USB webcam on his PC (LolaPC wakes it for one picture).
 - She can only look while its switch (option lola_webcam_switch, default
   input_boolean.lola_webcam) is on. He can turn it on and off on the page, and preview it
   there without her seeing.
@@ -24,8 +25,9 @@ Every look is saved as the look files her room's screen shows (/media/look_N.jpg
 page is told she looked (the phone card says "She's looking"). The page doesn't show what
 she saw, and nothing here keeps it.
 
-Watch together (watch_mode.py): the page starts and stops it, sets how chatty she is and the
-TV's four corners in the webcam picture, and shows the newest picture she got.
+Watch together (watch_mode.py): the page starts and stops it, sets how chatty she is, which
+camera watches the TV, and the TV's four corners in that camera's picture (for the room
+camera also turning it to the TV: watch_room.py), and shows the newest picture she got.
 
 Her direct brain looks with look_with_frames() (claude_brain.py's look_through_camera).
 """
@@ -49,7 +51,8 @@ from aiohttp import WSMsgType, web
 from app import ha_agent
 from app.eyes import EYES
 from app.pc_link import PC_LINK, save_look_files
-from app.watch_mode import CHATTINESS, PLACES, WATCH
+from app.watch_mode import CHATTINESS, PLACES, TV_CAMERAS, WATCH
+from app.watch_room import ROOM_TV
 
 try:
     from PIL import Image, ImageOps
@@ -105,6 +108,8 @@ class Cameras:
         app.router.add_post("/watch/settings", self._watch_settings_route)
         app.router.add_post("/watch/cut", self._watch_cut_route)
         app.router.add_get("/watch/newest.jpg", self._watch_newest_route)
+        app.router.add_post("/watch/room/picture", self._room_picture_route)
+        app.router.add_post("/watch/room/turn", self._room_turn_route)
         app.router.add_get("/eyes", self._eyes_route)
         app.router.add_post("/eyes/tune", self._eyes_tune_route)
         app.router.add_post("/eyes/measure", self._eyes_measure_route)
@@ -226,6 +231,8 @@ class Cameras:
 
     async def _preview_route(self, request: web.Request) -> web.Response:
         """POST /preview: the webcam's picture now, for Espen only (she doesn't get it)."""
+        if EYES.configured:   # (the room camera)
+            return await self._room_picture_route(request)
         result, frames = await self._webcam(for_her=False)
         if not frames:
             return web.json_response({"ok": False, "message": result.get("reason") or "No picture."})
@@ -247,10 +254,15 @@ class Cameras:
         return web.json_response({"ok": ok, "message": message, **await self.status()})
 
     async def _watch_settings_route(self, request: web.Request) -> web.Response:
-        """POST /watch/settings {chattiness, corners | whole}."""
+        """POST /watch/settings {chattiness, tv_camera, corners | whole, room_corners | room_whole}.
+        The room camera's corners are saved with where it points now (the TV's view)."""
         data = await request.json()
+        room = data.get("room_corners") is not None or bool(data.get("room_whole"))
         WATCH.change(chattiness=data.get("chattiness") if data.get("chattiness") in CHATTINESS else None,
-                     corners=data.get("corners"), whole=bool(data.get("whole")))
+                     corners=data.get("corners"), whole=bool(data.get("whole")),
+                     tv_camera=data.get("tv_camera") if data.get("tv_camera") in TV_CAMERAS else None,
+                     room_corners=data.get("room_corners"), room_whole=bool(data.get("room_whole")),
+                     room_view=await EYES.position() if room else None)
         status = await self.status()
         await self._send_status(status)
         return web.json_response(status)
@@ -259,8 +271,13 @@ class Cameras:
         """POST /watch/cut {corners}: the webcam picture cut out by these corners, as she'd get
         it while watching (for Espen only: she doesn't get it)."""
         data = await request.json()
+        if WATCH.camera() == "room":
+            jpeg, problem = await ROOM_TV.cut_for_page(data.get("corners"))
+            if jpeg is None:
+                return web.json_response({"ok": False, "message": problem})
+            return web.Response(body=jpeg, content_type="image/jpeg", headers={"Cache-Control": "no-store"})
         if WEBCAM_ENTITY:
-            return web.json_response({"ok": False, "message": "Watching the TV needs the USB webcam on your PC."})
+            return web.json_response({"ok": False, "message": "Watching the TV needs the room camera or the USB webcam on your PC."})
         if not PC_LINK.connected:
             return web.json_response({"ok": False, "message": "Lola PC isn't running on your PC."})
         reply = await PC_LINK.ask({"what": "webcam", "for": "espen", "corners": data.get("corners")}, WEBCAM_S)
@@ -281,6 +298,25 @@ class Cameras:
         if jpeg is None:
             raise web.HTTPNotFound()
         return web.Response(body=jpeg, content_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    async def _room_picture_route(self, request: web.Request) -> web.Response:
+        """POST /watch/room/picture: the room camera's picture now, for Espen only (she doesn't
+        get it): to point it at the TV and set the corners."""
+        jpeg, problem = await EYES.still()
+        if jpeg is None:
+            return web.json_response({"ok": False, "message": problem})
+        return web.Response(body=jpeg, content_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    async def _room_turn_route(self, request: web.Request) -> web.Response:
+        """POST /watch/room/turn {pan, tilt}: turn the room camera by this much (degrees: right
+        and up are positive), to point it at the TV."""
+        try:
+            data = await request.json()
+            pan = max(-90.0, min(90.0, float(data.get("pan") or 0)))
+            tilt = max(-45.0, min(45.0, float(data.get("tilt") or 0)))
+        except (ValueError, TypeError):
+            return web.json_response({"ok": False, "message": "Say how far: pan and tilt in degrees."}, status=400)
+        return web.json_response(await EYES.page_turn(pan, tilt))
 
     # Her eyes (eyes.py), for checking the camera's numbers: numbers only, never a picture.
 
@@ -313,7 +349,9 @@ class Cameras:
         return {
             "type": "status",
             "phone": {"live": bool(self._live), "photo_age": self._photo_age()},
-            "webcam": {"source": "ha" if WEBCAM_ENTITY else "pc", "entity": WEBCAM_ENTITY,
+            "webcam": {"source": "eyes" if EYES.configured else "ha" if WEBCAM_ENTITY else "pc",
+                       "entity": EYES.entity if EYES.configured else WEBCAM_ENTITY,
+                       "turns": EYES.turning is not None,
                        "pc": PC_LINK.connected, "switch": WEBCAM_SWITCH, "allowed": await self._switch_state()},
             "watch": WATCH.status(),
         }

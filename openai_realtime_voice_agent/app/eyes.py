@@ -33,6 +33,11 @@ Where the pictures come from
   stream delay) are in TUNING, and can be changed in that file ("tune") without a new
   version; measure() works them out from how the picture moves.
 
+Watching a film together on the TV (watch_room.py)
+- The camera turns to the TV and stays there (film()): she can look and zoom, but not turn,
+  her close looks don't move it, and her turns get the film's pictures (watch_mode.py)
+  instead of a glimpse, with no looks of her own.
+
 When she can't see
 - The webcam switch (lola_webcam_switch) is off: her eyes are closed, whatever she asks.
 - Optional lola_eyes_privacy_switch: a switch that hides the lens while it's on (Tapo's
@@ -233,6 +238,16 @@ def _label(draw, xy: tuple[float, float], text: str, font, anchor: str, stroke: 
         draw.text(xy, text, font=font, fill="white", anchor=anchor, stroke_width=stroke, stroke_fill="black")
     except (ValueError, TypeError):   # (a bitmap font: no anchors, no edge)
         draw.text((xy[0] - (4 if anchor[0] == "m" else 0), xy[1] - (6 if anchor[1] == "m" else 0)), text, font=font, fill="white")
+
+
+def _scaled(jpeg: bytes, width: int) -> bytes:
+    """A JPEG made `width` wide (if it's wider)."""
+    image = Image.open(io.BytesIO(jpeg)).convert("RGB")
+    if image.width > width:
+        image = image.resize((width, round(image.height * width / image.width)))
+    out = io.BytesIO()
+    image.save(out, "JPEG", quality=85)
+    return out.getvalue()
 
 
 def with_grid(jpeg: bytes) -> bytes:
@@ -713,6 +728,7 @@ class Eyes:
         self._moves: deque = deque(maxlen=20)    # the camera following her looks: (when done, pan, tilt) ...
         self._given_at = 0.0             # ... and the time of the last whole picture she was given
         self._gaze: asyncio.Task | None = None   # the camera following a close look, while it does
+        self.watching = False            # on the TV for watching a film together (film())
 
     # ----- setup -----
 
@@ -838,13 +854,13 @@ class Eyes:
         if active and not self._was_active:
             self._opened_at = now
         self._was_active = active
-        wanted = (active or now < self._until) and await self.switch_on()
+        wanted = (active or now < self._until or self.watching) and await self.switch_on()
         if wanted:
             if not self.feed.running:
                 await self._set_hidden(False)
                 self.feed.start()
                 logger.info("👁️ her eyes are open" + (" (active mode)" if active else ""))
-            if active:
+            if active and not self.watching:
                 await self._maybe_look(now)
         elif self.feed.running or self.feed.wanted:
             await self.feed.stop()
@@ -931,7 +947,7 @@ class Eyes:
         """(words, pictures, a mark for told()) for her next turn: in active mode, what's in
         front of her, or that nothing has changed. fresh: she needs the picture anyway (a new
         conversation, or her last one has left it)."""
-        if not self.configured or not self._active():
+        if not self.configured or not self._active() or self.watching:   # (watching: the film's pictures come instead)
             return "", [], None
         if self._switch_state != "on":
             if self._closed_told or self._switch_state != "off":   # (not read yet, or unreadable: nothing to say)
@@ -989,6 +1005,9 @@ class Eyes:
             return Seen(CLOSED, [])
         if do in ("turn", "look_around", "save_view") and self.turning is None:
             return Seen("Your eyes can't turn: the add-on doesn't know the camera's entity.", [])
+        if do in ("turn", "look_around") and self.watching:
+            return Seen("While you're watching the film together, the camera stays on the TV. You can still look "
+                        "and zoom.", [])
         async with self._lock:
             self._until = time.monotonic() + LINGER_S
             try:
@@ -1055,7 +1074,7 @@ class Eyes:
         background), as eyes follow what they look at. Only through the camera's own ONVIF
         (quick, and it says where it points). Returns what she's told about it."""
         turning, t = self.turning, self.tune
-        if turning is None or not turning.by_camera or not turning.known:
+        if turning is None or not turning.by_camera or not turning.known or self.watching:
             return ""
         cx, cy = (box[0] + box[2]) / 2 - 0.5, (box[1] + box[3]) / 2 - 0.5
         asked = (cx * t["h_fov"] if abs(cx) > CENTRE_OFF else 0.0, -cy * t["v_fov"] if abs(cy) > CENTRE_OFF else 0.0)
@@ -1150,6 +1169,79 @@ class Eyes:
         names = ", ".join(label.split(" (")[0] for label, _ in tiles)
         return Seen(f"You looked all round the room. Left to right, top row then bottom: {names}. You've turned back "
                     f"since; turn to one with to = its direction, e.g. 'left 90'. {self.views_text()}", [picture])
+
+    # ----- watching a film together on the TV (watch_room.py) -----
+
+    async def film(self, on: bool, view: list[float] | None = None) -> str:
+        """Watching the TV through this camera starts (turned to view, raw degrees, and kept
+        there) or stops. Returns a problem she or Espen can be told, or ""."""
+        if not on:
+            self.watching = False
+            self._until = time.monotonic() + LINGER_S
+            return ""
+        if not self.configured:
+            return "The room camera isn't set up (lola_eyes_rtsp)."
+        if not await self.switch_on(now=True):
+            return f"The room camera is switched off ({self.switch}), so she can't watch the TV."
+        async with self._lock:
+            self.watching = True
+            try:
+                if view is not None and self.turning is not None:
+                    await self.turning.refresh()
+                    await self.turning.to(float(view[0]), float(view[1]))
+                if not await self._open():
+                    self.watching = False
+                    return "No picture came from the room camera."
+            except (onvif_ptz.OnvifError, RuntimeError, aiohttp.ClientError, asyncio.TimeoutError) as e:
+                self.watching = False
+                logger.warning(f"👁️ the camera couldn't turn to the TV: {onvif_ptz.redact(str(e))}")
+                return f"The room camera couldn't turn to the TV ({onvif_ptz.redact(str(e))[:160]})."
+        logger.info("👁️ on the TV for watching together")
+        return ""
+
+    async def position(self) -> list[float] | None:
+        """Where the camera points now (raw degrees: pan, tilt), if known."""
+        if self.turning is None:
+            return None
+        await self.turning.refresh()
+        if not self.turning.known:
+            return None
+        return [round(self.turning.pan, 1), round(self.turning.tilt, 1)]
+
+    async def page_turn(self, pan: float, tilt: float) -> dict:
+        """The camera page turns the camera by this much (pointing it at the TV)."""
+        if self.turning is None:
+            return {"ok": False, "message": "The room camera can't turn."}
+        if not await self.switch_on(now=True):
+            return {"ok": False, "message": f"The room camera is switched off ({self.switch})."}
+        async with self._lock:
+            self._until = time.monotonic() + LINGER_S
+            try:
+                await self.turning.refresh()
+                moved = await self.turning.by(pan, tilt)
+            except (onvif_ptz.OnvifError, RuntimeError, aiohttp.ClientError, asyncio.TimeoutError) as e:
+                return {"ok": False, "message": f"It couldn't turn ({onvif_ptz.redact(str(e))[:160]})."}
+        note = limit_note((pan, tilt), moved).strip(" ()")
+        return {"ok": True, "message": note or f"Turned {turned_words(*moved)}.", "facing": self.facing()}
+
+    async def still(self, width: int | None = 1280) -> tuple[bytes | None, str]:
+        """A picture from the camera now, for Espen (the camera page): from its full stream,
+        `width` wide (None: as it comes), else the small picture. (bytes or None, problem)."""
+        if not self.configured:
+            return None, "The room camera isn't set up."
+        if not await self.switch_on(now=True):
+            return None, f"The room camera is switched off ({self.switch})."
+        async with self._lock:
+            self._until = time.monotonic() + LINGER_S
+            if not await self._open():
+                return None, "No picture came from the room camera."
+            full = await full_picture(self.full_url)
+            frame = self.feed.latest()
+        if full is not None:
+            return (full if width is None else await asyncio.to_thread(_scaled, full, width)), ""
+        if frame is not None:
+            return frame.jpeg, ""
+        return None, "No picture came from the room camera."
 
     def _view(self, name: str) -> str | None:
         """A saved view by name, also roughly ("the desk" for "desk")."""
@@ -1311,7 +1403,7 @@ class Eyes:
                 "turning_by": None if turning is None else "camera" if turning.by_camera else "home assistant" if self.entity else None,
                 "pan": None if turning is None or turning.pan is None else round(turning.pan, 1),
                 "tilt": None if turning is None or turning.tilt is None else round(turning.tilt, 1),
-                "open": self.feed.running,
+                "open": self.feed.running, "watching": self.watching,
                 "picture_age_s": round(time.monotonic() - frame.at, 1) if frame else None,
                 "pictures_kept": len(self.feed.frames), "switch": self._switch_state,
                 "person_sensor": self.person, "privacy_switch": self.privacy, "gap_min": self.gap_s / 60,

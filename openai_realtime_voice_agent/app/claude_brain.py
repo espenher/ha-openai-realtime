@@ -165,8 +165,8 @@ WATCH_TOOL = {
     "description": (
         "Start or stop watching a film or show together with Espen. While you watch, pictures "
         "from it come to you every so often, with short notes on what's been on screen, and you "
-        "may get a turn to comment at good moments. where: 'tv' for the TV (the room webcam "
-        "pointed at it) or 'pc' for his PC screen; leave it out to use the last place. title: "
+        "may get a turn to comment at good moments. where: 'tv' for the TV or 'pc' for his PC "
+        "screen; leave it out to use the last place. title: "
         "the film's or show's name, if you know it (also to set it while watching). Use 'stop' "
         "when you're done watching or taking a break. Starting again within a few hours carries "
         "on with the same film and its notes, unless you give a different title."),

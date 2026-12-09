@@ -4,10 +4,12 @@ How it goes
 - Espen starts it on the camera page ("Watch together") or by asking her (her
   watch_together tool). It needs her direct brain, since she sees the pictures herself, and
   for the TV the room webcam's switch on.
-- LolaPC on his PC sends a picture of the film every so often (POST /pc/watch on the avatar
-  server). For the TV it comes from the webcam pointed at it, cut out by the TV's four
-  corners (set on the camera page) and straightened. For a film on his PC it comes from his
-  screen. LolaPC sends one about every EVERY_S seconds while the picture changes, sooner at a
+- For the TV, the pictures come from the room camera (her eyes, watch_room.py): it turns to
+  the TV, and the TV is cut out of its picture by four corners set on the camera page and
+  straightened. (Or, with tv_camera "webcam", from a USB webcam on his PC, as below.)
+- Otherwise LolaPC on his PC sends a picture of the film every so often (POST /pc/watch on
+  the avatar server): from the USB webcam pointed at the TV, cut out by its corners, or for a
+  film on his PC from his screen. LolaPC sends one about every EVERY_S seconds while the picture changes, sooner at a
   scene cut (never closer than SOONEST_S), and nothing while it stays the same. 640x360 is
   about 300 tokens.
 - A cheap model (WATCHER_MODEL) looks at each picture. It writes one line about what's on
@@ -29,7 +31,9 @@ film, its notes and its clock (the break not counted), unless he gives a differe
 picks "New film" on the camera page (forget). During the first WATCH_IDLE_S of a break her
 conversation stays open too, so she still has what she said.
 
-Settings kept in /data/watch.json: where (tv/pc), the TV's corners, how chatty she is.
+Settings kept in /data/watch.json: where (tv/pc), which camera watches the TV (tv_camera:
+room or webcam), the TV's corners in each (corners: webcam; room_corners and room_view: the
+room camera), how chatty she is.
 """
 
 from __future__ import annotations
@@ -48,12 +52,14 @@ from typing import Awaitable, Callable
 from aiohttp import web
 
 from app.pc_link import PC_LINK
+from app.watch_room import ROOM_TV
 
 logger = logging.getLogger(__name__)
 
 SETTINGS_FILE = pathlib.Path(os.environ.get("WATCH_SETTINGS", "/data/watch.json"))
 WATCHER_MODEL = "claude-haiku-5-5"
-PLACES = ("tv", "pc")          # tv: the webcam pointed at the TV; pc: his PC screen
+PLACES = ("tv", "pc")          # tv: the TV (the room camera, or a webcam pointed at it); pc: his PC screen
+TV_CAMERAS = ("room", "webcam")  # what watches the TV: the room camera (watch_room.py), or LolaPC's USB webcam
 EVERY_S = 30                   # a picture about this often while the picture changes...
 SOONEST_S = 10                 # ...sooner at a scene cut, but never closer than this
 PICTURE_WIDTH = 640            # (16:9 from the TV: 640x360, about 300 tokens)
@@ -121,10 +127,12 @@ def clock(seconds: float) -> str:
 
 class WatchMode:
     def __init__(self) -> None:
-        self.settings = {"where": "tv", "corners": None, "chattiness": "normal"}
+        self.settings = {"where": "tv", "corners": None, "chattiness": "normal",
+                         "tv_camera": None, "room_view": None, "room_corners": None}
         self._load()
         self.on = False
         self.where = self.settings["where"]
+        self.source = ""            # where the pictures come from now: "room" (watch_room.py) or "pc" (LolaPC)
         self.title = ""
         self.started = 0.0          # time.monotonic()
         self.notes: list[Note] = []
@@ -163,6 +171,10 @@ class WatchMode:
         if saved.get("chattiness") in CHATTINESS:
             self.settings["chattiness"] = saved["chattiness"]
         self.settings["corners"] = _corners(saved.get("corners"))
+        if saved.get("tv_camera") in TV_CAMERAS:
+            self.settings["tv_camera"] = saved["tv_camera"]
+        self.settings["room_view"] = _view(saved.get("room_view"))
+        self.settings["room_corners"] = _corners(saved.get("room_corners"))
 
     def _save(self) -> None:
         try:
@@ -170,15 +182,34 @@ class WatchMode:
         except OSError as e:
             logger.warning(f"🎬 couldn't save the watch settings: {e!r}")
 
-    def change(self, chattiness: str | None = None, corners=None, whole: bool = False) -> None:
-        """The camera page changed a setting (corners reach LolaPC with its next picture)."""
+    def change(self, chattiness: str | None = None, corners=None, whole: bool = False, tv_camera: str | None = None,
+               room_corners=None, room_whole: bool = False, room_view=None) -> None:
+        """The camera page changed a setting (corners reach LolaPC with its next picture; the
+        room camera's are used from its next check)."""
         if chattiness in CHATTINESS:
             self.settings["chattiness"] = chattiness
         if whole:
             self.settings["corners"] = None
         elif corners is not None:
             self.settings["corners"] = _corners(corners)
+        if tv_camera in TV_CAMERAS:
+            self.settings["tv_camera"] = tv_camera
+        if room_view is not None:
+            self.settings["room_view"] = _view(room_view)
+        if room_whole:
+            self.settings["room_corners"] = None
+        elif room_corners is not None:
+            self.settings["room_corners"] = _corners(room_corners)
         self._save()
+
+    def camera(self) -> str:
+        """What watches the TV: "room" (the room camera) unless it isn't set up or he picked the webcam."""
+        if self.settings.get("tv_camera") == "webcam" or not ROOM_TV.usable:
+            return "webcam"
+        return "room"
+
+    def _source_for(self, where: str) -> str:
+        return "room" if where == "tv" and self.camera() == "room" else "pc"
 
     # ---------- starting and stopping ----------
 
@@ -189,28 +220,42 @@ class WatchMode:
         title = title.strip()[:120] if title is not None else None
         if self.on and title is not None:
             self.title = title
-        if self.on and where == self.where:
+        source = self._source_for(where)
+        if self.on and where == self.where and source == self.source:
             await self._changed()
             return True, f"Watching {self._what()}."
         from app.claude_brain import DIRECT   # (here: claude_brain imports this module)
         if not await DIRECT.wanted():
             return False, "Watching needs her direct brain (input_boolean.lola_direct_brain), and it's off."
-        if not PC_LINK.connected:
-            return False, "LolaPC isn't running on Espen's PC, and the pictures come from there."
-        if where == "tv":
-            from app.cameras import CAMERAS, WEBCAM_ENTITY, WEBCAM_SWITCH
-            if WEBCAM_ENTITY:
-                return False, ("Watching the TV uses the USB webcam on Espen's PC. A Home Assistant camera "
-                               f"({WEBCAM_ENTITY}) can't do it yet.")
-            if await CAMERAS._switch_state() != "on":
-                return False, f"The webcam is switched off ({WEBCAM_SWITCH}), so she can't watch the TV."
-        reply = await PC_LINK.ask(self._job(where), timeout=15)
-        if reply is None:
-            return False, "Espen's PC didn't answer in time."
-        if reply.get("error"):
-            return False, str(reply["error"])[:300]
-        if reply.get("what") != "watch":
-            return False, "LolaPC on Espen's PC is an older version that can't watch. Restart it (Start Lola PC.bat)."
+        if source == "room":
+            if self.settings["room_view"] is None and ROOM_TV.eyes.turning is not None:
+                return False, ("The room camera doesn't know where the TV is yet. On the camera page (Lola camera), "
+                               "under Watch together, turn it to the TV and set the TV's corners.")
+            problem = await ROOM_TV.start(self)
+            if problem:
+                return False, problem
+            if self.on and self.source == "pc" and PC_LINK.connected:   # (it was LolaPC's pictures until now)
+                asyncio.create_task(PC_LINK.ask({"what": "watch", "on": False}, 5))
+        else:
+            if not PC_LINK.connected:
+                return False, "LolaPC isn't running on Espen's PC, and the pictures come from there."
+            if where == "tv":
+                from app.cameras import CAMERAS, WEBCAM_ENTITY, WEBCAM_SWITCH
+                if WEBCAM_ENTITY:
+                    return False, ("Watching the TV uses the room camera or the USB webcam on Espen's PC. A Home "
+                                   f"Assistant camera ({WEBCAM_ENTITY}) can't do it yet.")
+                if await CAMERAS._switch_state() != "on":
+                    return False, f"The webcam is switched off ({WEBCAM_SWITCH}), so she can't watch the TV."
+            reply = await PC_LINK.ask(self._job(where), timeout=15)
+            if reply is None:
+                return False, "Espen's PC didn't answer in time."
+            if reply.get("error"):
+                return False, str(reply["error"])[:300]
+            if reply.get("what") != "watch":
+                return False, "LolaPC on Espen's PC is an older version that can't watch. Restart it (Start Lola PC.bat)."
+            if self.on and self.source == "room":   # (it was the room camera's pictures until now)
+                await ROOM_TV.stop()
+        self.source = source
         starting = not self.on
         resume = starting and self._resumes(title)
         self.on, self.where = True, where
@@ -231,7 +276,8 @@ class WatchMode:
             self._newest.clear()
             self._asked_at, self._wait_s = time.monotonic(), FIRST_REMARK_S
             self._minder = asyncio.create_task(self._mind())
-        logger.info(f"🎬 {'carrying on' if resume else 'watching'} {'the TV' if where == 'tv' else 'his PC screen'}"
+        logger.info(f"🎬 {'carrying on' if resume else 'watching'} "
+                    + ("the TV (room camera)" if source == "room" else "the TV (webcam)" if where == "tv" else "his PC screen")
                     + (" (with a title)" if self.title else "") + f", {self.settings['chattiness']}"
                     + (f", {clock(self._watched_s)} in, {len(self.notes)} notes kept" if resume else ""))
         await self._changed()
@@ -262,7 +308,9 @@ class WatchMode:
             if task is not None and task is not asyncio.current_task():
                 task.cancel()
         self._pending = None
-        if PC_LINK.connected:
+        if self.source == "room":
+            await ROOM_TV.stop()
+        elif PC_LINK.connected:
             asyncio.create_task(PC_LINK.ask({"what": "watch", "on": False}, 5))
         u = self._used
         logger.info(f"🎬 stopped watching ({why}) after {clock(self._watched_s)}: "
@@ -287,7 +335,8 @@ class WatchMode:
             await asyncio.sleep(MIND_S)
             checks += 1
             if time.monotonic() - self._heard_pc > NO_PC_S:
-                await self.stop("LolaPC stopped sending pictures")
+                await self.stop("the room camera stopped sending pictures" if self.source == "room"
+                                else "LolaPC stopped sending pictures")
             elif time.monotonic() - self.started > MAX_S:
                 await self.stop("it's been four hours", can_resume=False)
             elif self.where == "tv" and checks % 3 == 0:
@@ -302,6 +351,21 @@ class WatchMode:
             except Exception:
                 pass
 
+    # ---------- pictures from the room camera (watch_room.py) ----------
+
+    def heard(self) -> None:
+        """Pictures are coming (from the room camera)."""
+        self._heard_pc = time.monotonic()
+
+    async def set_dark(self, dark: bool) -> None:
+        if dark != self.dark:
+            self.dark = dark
+            await self._changed()
+
+    async def room_picture(self, jpeg: bytes) -> None:
+        if self.on and self.source == "room":
+            await self._picture(jpeg)
+
     # ---------- pictures from LolaPC ----------
 
     async def handle_pc(self, request: web.Request) -> web.Response:
@@ -311,7 +375,7 @@ class WatchMode:
             data = await request.json()
         except ValueError:
             return web.json_response({"watching": False}, status=400)
-        if not self.on:
+        if not self.on or self.source != "pc":
             return web.json_response({"watching": False})
         self._heard_pc = time.monotonic()
         dark = bool(data.get("dark"))
@@ -487,6 +551,8 @@ class WatchMode:
         return {
             "on": self.on, "where": self.where if self.on else self.settings["where"], "title": self.title,
             "chattiness": self.settings["chattiness"], "corners": self.settings["corners"],
+            "tv_camera": self.camera(), "room_usable": ROOM_TV.usable,
+            "room_view": self.settings["room_view"], "room_corners": self.settings["room_corners"],
             "seconds": int(time.monotonic() - self.started) if self.on else 0,
             "pictures": self.pictures, "remarks": self.remarks, "dark": self.dark,
             "last_note": self.notes[-1].seen if self.notes else "",
@@ -498,8 +564,17 @@ class WatchMode:
         return self._newest[-1][1] if self._newest else None
 
 
+def _view(value) -> list[float] | None:
+    """[pan, tilt]: where the room camera faces the TV (eyes.py's degrees), or None."""
+    try:
+        pan, tilt = (round(float(v), 1) for v in value)
+    except (TypeError, ValueError):
+        return None
+    return [pan, tilt]
+
+
 def _corners(value) -> list[list[float]] | None:
-    """Four [x, y] corners, 0 to 1 across the webcam picture (top left, top right, bottom
+    """Four [x, y] corners, 0 to 1 across the camera's picture (top left, top right, bottom
     right, bottom left), or None for the whole picture."""
     try:
         corners = [[min(1.0, max(0.0, float(x))), min(1.0, max(0.0, float(y)))] for x, y in value]

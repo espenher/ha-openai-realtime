@@ -10,10 +10,11 @@
   /api/hassio_ingress/<token>/.
   - Your phone: live view she can look through (the phone only sends a picture when she
     looks), and photos to show her.
-  - Room webcam: her switch for it, and a preview only you see.
-  - Watch together: she watches a film with you (app/watch_mode.py), from the webcam pointed
-    at the TV or from your PC screen. Here you start and stop it, set how chatty she is, and
-    drag four dots onto the TV's corners in the webcam picture.
+  - Room camera (or webcam): her switch for it, and a preview only you see.
+  - Watch together: she watches a film with you (app/watch_mode.py), from the TV (the room
+    camera turned to it, app/watch_room.py, or a webcam pointed at it) or from your PC
+    screen. Here you start and stop it, set how chatty she is, pick the camera for the TV,
+    turn the room camera to the TV, and drag four dots onto the TV's corners in its picture.
 -->
 <style>
   :root {
@@ -48,6 +49,7 @@
   .flash.go { opacity: .65; transition: none; }
   .row { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
   .row > * { flex: 1 1 140px; }
+  .row > .turn { flex: 1 1 0; min-width: 0; padding-inline: 6px; }   /* the four arrows: one line */
   button, .button { appearance: none; font: inherit; font-weight: 600; border-radius: 12px; padding: 12px 14px; min-height: 48px;
     border: 1px solid var(--line); background: var(--card); color: var(--text); cursor: pointer; text-align: center;
     display: inline-flex; align-items: center; justify-content: center; position: relative; }
@@ -113,7 +115,7 @@
   </section>
 
   <section class="card">
-    <header><h2>Room webcam</h2><span class="pill" id="webcamState">…</span></header>
+    <header><h2 id="webcamTitle">Room webcam</h2><span class="pill" id="webcamState">…</span></header>
     <div class="toggle">
       <span>She may look through it</span>
       <label class="switch"><input type="checkbox" id="webcamSwitch" disabled aria-label="She may look through the webcam"><span></span></label>
@@ -128,7 +130,7 @@
     <header><h2>Watch together</h2><span class="pill" id="watchState">Off</span></header>
     <div class="fields">
       <label>Where<select id="watchWhere">
-        <option value="tv">TV (the room webcam)</option>
+        <option value="tv">TV</option>
         <option value="pc">My PC screen</option>
       </select></label>
       <label>She talks<select id="watchChatty">
@@ -151,10 +153,25 @@
     </div>
 
     <div id="tvCorners">
-      <h3>The TV in the webcam picture</h3>
+      <h3 id="cornersTitle">The TV in the webcam picture</h3>
+      <div class="fields" id="tvCameraRow" hidden>
+        <label>Camera for the TV<select id="tvCamera">
+          <option value="room">The room camera</option>
+          <option value="webcam">USB webcam on my PC</option>
+        </select></label>
+      </div>
       <p class="hint" id="cornersHint">She gets only the TV's picture, cut out and straightened. Set where it is once.</p>
       <div class="row"><button id="cornersBtn">Set the TV's corners</button></div>
       <div id="cornerBox" hidden>
+        <div id="turnBox" hidden>
+          <p class="hint">Turn the camera until the whole TV is in the picture (each press turns it a little).</p>
+          <div class="row">
+            <button class="turn" data-pan="-10" aria-label="Turn left">◀ Left</button>
+            <button class="turn" data-tilt="5" aria-label="Turn up">▲ Up</button>
+            <button class="turn" data-tilt="-5" aria-label="Turn down">▼ Down</button>
+            <button class="turn" data-pan="10" aria-label="Turn right">Right ▶</button>
+          </div>
+        </div>
         <div class="cornerView" id="cornerView">
           <img id="cornerImg" alt="The webcam's picture">
           <svg viewBox="0 0 1 1" preserveAspectRatio="none"><polygon id="cornerPoly" points=""></polygon></svg>
@@ -424,7 +441,7 @@ async function setWebcam(on) {
 async function preview() {
   const out = $("previewStatus"), img = $("preview");
   out.className = "status wait";
-  out.textContent = "Waking the webcam…";
+  out.textContent = status && status.webcam && status.webcam.source === "eyes" ? "Getting the room camera's picture…" : "Waking the webcam…";
   try {
     const response = await call("preview", { method: "POST" });
     if ((response.headers.get("Content-Type") || "").startsWith("image/")) {
@@ -518,9 +535,15 @@ function showWatch(watch) {
   $("watchBtn").classList.toggle("primary", !on);
   pill.className = "pill" + (on ? " on" : "");
   showWatchClock(watch);
-  $("watchHint").textContent = $("watchWhere").value === "tv"
-    ? "From the room webcam, pointed at the TV (its switch above has to be on). The webcam stays on while you watch."
-    : "From your PC screen (Lola PC). Netflix and the like in a browser can come out black.";
+  const tv = $("watchWhere").value === "tv";
+  $("tvCameraRow").hidden = !watch.room_usable;
+  if (document.activeElement !== $("tvCamera") && watch.tv_camera) $("tvCamera").value = watch.tv_camera;
+  const room = roomTV();
+  $("watchHint").textContent = !tv
+    ? "From your PC screen (Lola PC). Netflix and the like in a browser can come out black."
+    : room ? "From the room camera (its switch above has to be on). It turns to the TV and stays there while you watch."
+    : "From the webcam on your PC, pointed at the TV (its switch above has to be on). The webcam stays on while you watch.";
+  $("cornersTitle").textContent = room ? "The TV in the room camera's picture" : "The TV in the webcam picture";
   $("tvCorners").hidden = $("watchWhere").value !== "tv";
   $("watchNow").hidden = !on;
   if (on) {
@@ -535,8 +558,12 @@ function showWatch(watch) {
     $("watchNote").hidden = !watch.last_note;
     $("watchNote").textContent = watch.last_note ? `What she noted last: ${watch.last_note}` : "";
   }
-  $("cornersHint").textContent = watch.corners
-    ? "She gets only the TV's picture, cut out by its corners and straightened."
+  $("cornersHint").textContent = room
+    ? (!watch.room_view && status && status.webcam && status.webcam.turns
+        ? "Turn the room camera to the TV and set the TV's corners once. Until then she can't watch the TV."
+        : watch.room_corners ? "She gets only the TV's picture, cut out of the camera's sharp picture and straightened."
+        : "She gets the room camera's whole picture now. Set the TV's corners so she gets just the TV.")
+    : watch.corners ? "She gets only the TV's picture, cut out by its corners and straightened."
     : "She gets the whole webcam picture now. Set the TV's corners so she gets just the TV.";
 }
 
@@ -553,12 +580,29 @@ function showWatchClock(watch = status && status.watch) {
 
 // ----- the TV's corners -----
 
+function roomTV() {   // the room camera watches the TV (else the webcam on his PC)
+  return $("tvCamera").value === "room" && !!(status && status.watch && status.watch.room_usable);
+}
+
 async function openCorners() {
+  if (!(await cornerPicture())) return;
+  const watch = (status && status.watch) || {};
+  corners = ((roomTV() ? watch.room_corners : watch.corners) || FALLBACK_CORNERS).map(c => c.slice());
+  $("cornerBox").hidden = false;
+  $("turnBox").hidden = !(roomTV() && status && status.webcam && status.webcam.turns);
+  $("cutImg").hidden = true;
+  $("cornersStatus").className = "status";
+  $("cornersStatus").textContent = "Only you see this.";
+  drawCorners();
+}
+
+// The camera's picture now, under the dots. False if none came.
+async function cornerPicture() {
   const out = $("cornersStatus");
   out.className = "status wait";
-  out.textContent = "Getting the webcam's picture…";
+  out.textContent = roomTV() ? "Getting the room camera's picture…" : "Getting the webcam's picture…";
   try {
-    const response = await call("preview", { method: "POST" });
+    const response = await call(roomTV() ? "watch/room/picture" : "preview", { method: "POST" });
     if (!(response.headers.get("Content-Type") || "").startsWith("image/")) {
       const data = await response.json().catch(() => ({}));
       out.className = "status bad";
@@ -571,14 +615,31 @@ async function openCorners() {
   } catch {
     out.className = "status bad";
     out.textContent = "Couldn't reach Lola's add-on.";
-    return;
+    return false;
   }
-  corners = ((status && status.watch && status.watch.corners) || FALLBACK_CORNERS).map(c => c.slice());
-  $("cornerBox").hidden = false;
-  $("cutImg").hidden = true;
-  out.className = "status";
-  out.textContent = "Only you see this.";
-  drawCorners();
+  return true;
+}
+
+async function turnRoom(pan, tilt) {   // the arrows: turn the room camera a little, then a new picture
+  const out = $("cornersStatus"), buttons = document.querySelectorAll(".turn");
+  buttons.forEach(b => b.disabled = true);
+  out.className = "status wait";
+  out.textContent = "Turning…";
+  try {
+    const response = await call("watch/room/turn", json({ pan, tilt }));
+    const data = await response.json();
+    if (data.ok && await cornerPicture()) {
+      out.className = "status";
+      out.textContent = `${data.message} Only you see this.`;
+    } else if (!data.ok) {
+      out.className = "status bad";
+      out.textContent = data.message || "It couldn't turn.";
+    }
+  } catch {
+    out.className = "status bad";
+    out.textContent = "Couldn't reach Lola's add-on.";
+  }
+  buttons.forEach(b => b.disabled = false);
 }
 
 function drawCorners() {
@@ -618,9 +679,11 @@ async function saveCorners() {
   if (!corners) return;
   corners = inOrder(corners);
   drawCorners();
-  if (await watchSettings({ corners })) {
+  if (await watchSettings(roomTV() ? { room_corners: corners } : { corners })) {
     $("cornersStatus").className = "status ok";
-    $("cornersStatus").textContent = "Saved. While you watch, she gets just this part of the picture.";
+    $("cornersStatus").textContent = roomTV()
+      ? "Saved, with where the camera points now. While you watch, it turns here and she gets just the TV."
+      : "Saved. While you watch, she gets just this part of the picture.";
   }
 }
 
@@ -649,11 +712,13 @@ async function checkCut() {
 }
 
 async function wholePicture() {
-  if (await watchSettings({ whole: true })) {
+  const room = roomTV();
+  if (await watchSettings(room ? { room_whole: true } : { whole: true })) {
     corners = FALLBACK_CORNERS.map(c => c.slice());
     $("cornerBox").hidden = true;
     $("cornersStatus").className = "status ok";
-    $("cornersStatus").textContent = "She gets the whole webcam picture.";
+    $("cornersStatus").textContent = room ? "She gets the room camera's whole picture, from where it points now."
+      : "She gets the whole webcam picture.";
   }
 }
 
@@ -668,7 +733,9 @@ function showStatus(message) {
   toggle.disabled = !(cam.allowed === "on" || cam.allowed === "off");
   pill.textContent = cam.allowed === "on" ? "She may look" : cam.allowed === "off" ? "Off" : "Not set up";
   pill.className = "pill" + (cam.allowed === "on" ? " on" : "");
-  const source = cam.source === "ha" ? `Camera: ${cam.entity}.`
+  $("webcamTitle").textContent = cam.source === "eyes" ? "Room camera" : "Room webcam";
+  const source = cam.source === "eyes" ? `The room camera${cam.entity ? ` (${cam.entity})` : ""}${cam.turns ? ", which can turn" : ""}.`
+    : cam.source === "ha" ? `Camera: ${cam.entity}.`
     : cam.pc ? "USB webcam on your PC (Lola PC is running)." : "USB webcam on your PC. Lola PC isn't running, so there's no picture.";
   $("webcamHint").textContent = cam.allowed === "missing"
     ? `${source} Her switch for it (${cam.switch}) doesn't exist in Home Assistant yet.`
@@ -736,6 +803,14 @@ $("cornersBtn").onclick = openCorners;
 $("saveCorners").onclick = saveCorners;
 $("checkCut").onclick = checkCut;
 $("wholePicture").onclick = wholePicture;
+$("tvCamera").onchange = event => {   // another camera: its own corners
+  $("cornerBox").hidden = true;
+  $("cornersStatus").textContent = "";
+  watchSettings({ tv_camera: event.target.value });
+};
+document.querySelectorAll(".turn").forEach(button => {
+  button.onclick = () => turnRoom(Number(button.dataset.pan || 0), Number(button.dataset.tilt || 0));
+});
 setInterval(() => showWatchClock(), 1000);
 
 // The phone stops the camera in the background anyway: say so, and start again on return.
