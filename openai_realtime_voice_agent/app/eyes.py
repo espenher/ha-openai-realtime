@@ -11,6 +11,11 @@ How she sees
   camera's full picture), turns the camera, sweeps the whole room into one picture, and
   saves named views to turn back to (use). Outside active mode that's all there is: she
   uses it when Espen asks, or when seeing helps with what he asked.
+- Turning is hers to do, without asking (TOOL says so). A deliberate look goes look, turn
+  to what matters, look again: a plain look's answer tells her to (GLANCE), unless it's in
+  the middle already. While she's just talking she writes "[eyes C3]" in her reply and the
+  camera drifts there as she speaks, without anybody waiting (drift; eyes_drift.py). When
+  something catches her eye, she turns to it before she says anything (LOOK_PROMPT).
 - Her pictures have letters along the top and numbers down the side (COLUMNS x ROWS
   squares), so she can point: "zoom C3", "turn H2" (centre that square).
 - When she zooms in on something off the middle, the camera then turns to put it in the
@@ -104,6 +109,8 @@ BIG_FRAMES = 3
 NEAR_VIEW_DEG = 12        # this close to a saved view counts as facing it
 CENTRE_OFF = 0.1          # a close look this far off the middle (of the picture's width or height) turns the camera to centre it
 SETTLE_WAIT_S = 10        # her next turn waits at most this long for the camera to finish following a look
+DRIFT_WAIT_S = 1.5        # ... and this long when it's only drifting while she talked
+DRIFT_GAP_S = 15          # her eyes drift at most this often (the motor can be heard)
 STEP = {"left": 30.0, "right": 30.0, "up": 15.0, "down": 15.0}   # a turn with no number
 
 # This camera's numbers (a Tapo C260; checked against the real one with measure()). Each can
@@ -135,8 +142,16 @@ TOOL = {
     "description": (
         "Your eyes: the camera in Espen's living room. You see the pictures yourself. They have "
         "letters A-H along the top and numbers 1-5 down the side, so you can point at a square "
-        "like C3 (squares mean the last whole picture you were given). do: 'look' (what's in "
-        "front of you now); 'zoom' with at = a square or a range like 'C3' or 'B2-D4' (a sharp "
+        "like C3 (squares mean the last whole picture you were given). Turning is yours to do, "
+        "like turning your head: never ask whether you should and don't offer to, just do it. "
+        "When Espen asks you to look at something (or at him), or wants to know something "
+        "you'd have to see, don't answer from a glance: first turn to what matters (do 'turn' "
+        "with at = its square), then answer from the new picture. Only skip that when it's in "
+        "the middle already (D3 or E3). When it isn't in the picture at all, turn to the saved "
+        "view where it should be, or look_around and then turn to it. While you're just "
+        "talking, let your eyes wander as anybody's do: [eyes C3] anywhere in your reply "
+        "(never spoken) turns the camera to C3 while you talk, for whatever has caught your "
+        "interest. do: 'look' (what's in front of you now); 'zoom' with at = a square or a range like 'C3' or 'B2-D4' (a sharp "
         "close-up from the camera's full picture; when it's off the middle, the camera then "
         "turns to put it in the middle, as eyes follow what they look at); 'turn' with to = a "
         "saved view, 'home', or a direction like 'left 40' or 'up 15' (degrees), or with at = a "
@@ -160,9 +175,13 @@ TOOL = {
 
 LOOK_PROMPT = (
     "(Not said by the user. Your eyes caught something: {why}. The picture is what's in front of "
-    "you now. {facing} Don't describe it: anybody there sees it too. If it gives you something "
+    "you now. {facing} If something in it interests you and isn't in the middle, turn to it first "
+    "(your eyes: turn, with at = its square), before you say anything. "
+    "Don't describe it: anybody there sees it too. If it gives you something "
     "to say, say it in a sentence or two: a reaction, a question, a joke. If not, reply only "
     "[quiet].)")
+GLANCE = ("That's a first glance. If what matters isn't in the middle, turn to it now (turn, with at = its "
+          "square) and answer from that picture. Don't ask first.")
 LOOK_WHY = {"person": "the camera noticed somebody moving", "change": "the view changed a lot"}
 CLOSED = "Your eyes are closed: Espen has the camera switched off."
 
@@ -727,7 +746,9 @@ class Eyes:
         self._task: asyncio.Task | None = None
         self._moves: deque = deque(maxlen=20)    # the camera following her looks: (when done, pan, tilt) ...
         self._given_at = 0.0             # ... and the time of the last whole picture she was given
-        self._gaze: asyncio.Task | None = None   # the camera following a close look, while it does
+        self._gaze: asyncio.Task | None = None   # the camera following a close look (or drifting), while it does
+        self._gaze_wait = SETTLE_WAIT_S  # how long her next turn waits for that
+        self._drifted_at = -1e9          # when her eyes last drifted
         self.watching = False            # on the TV for watching a film together (film())
 
     # ----- setup -----
@@ -906,14 +927,16 @@ class Eyes:
         if result.startswith("ok") or result == "quiet":
             self._saw(frame)
             self._big, self._person_at = 0, -1e9
-            from app.cameras import CAMERAS   # (late: cameras is heavier, and not needed before)
-            await CAMERAS.note_seen("webcam", [frame.jpeg])
+            if self._given_at <= frame.at:   # (else she turned and has a newer picture, shown already)
+                from app.cameras import CAMERAS   # (late: cameras is heavier, and not needed before)
+                await CAMERAS.note_seen("webcam", [frame.jpeg])
         else:
             self._seen_at = time.monotonic() - self.gap_s + 30   # (busy: try again in half a minute at the soonest)
         logger.info(f"👁️ a look of her own ({why}): {result}")
 
     def _saw(self, frame: Frame | None) -> None:
-        if frame is not None and (not self._moves or frame.at >= self._moves[-1][0]):
+        if (frame is not None and (not self._moves or frame.at >= self._moves[-1][0])
+                and (self._seen is None or frame.at >= self._seen.at)):   # (never back to an older view)
             self._seen, self._big = frame, 0   # (changes count from what she's seen)
         self._seen_at = time.monotonic()
 
@@ -934,10 +957,11 @@ class Eyes:
         return (box[0] - dx, box[1] + dy, box[2] - dx, box[3] + dy)
 
     async def settled(self) -> None:
-        """Until the camera has finished following her last close look (at most SETTLE_WAIT_S)."""
+        """Until the camera has finished following her last close look (at most SETTLE_WAIT_S;
+        DRIFT_WAIT_S when it's only drifting)."""
         if self._gaze is not None and not self._gaze.done():
             try:
-                await asyncio.wait_for(asyncio.shield(self._gaze), SETTLE_WAIT_S)
+                await asyncio.wait_for(asyncio.shield(self._gaze), self._gaze_wait)
             except (asyncio.TimeoutError, Exception):
                 pass
 
@@ -954,14 +978,14 @@ class Eyes:
                 return "", [], None
             return f"({CLOSED})", [], ("closed",)
         if self._gaze is not None and not self._gaze.done():
-            return "(Your eyes: the camera is still turning to follow your last close look.)", [], None
+            return "(Your eyes: the camera is still turning to what you looked at last.)", [], None
         frame = self.feed.latest()
         if frame is None:
             return "", [], None
         followed = self._since_given() != (0.0, 0.0)   # (the camera has turned since her last picture)
         if not fresh and not followed and self._seen is not None and change(frame.thumb, self._seen.thumb) < SAME:
             return f"(Your eyes: nothing has changed in front of you since your last picture. {self.facing()})", [], ("same",)
-        text = f"(Your eyes, now: {self.facing()} Letters along the top, numbers down the side, for pointing."
+        text = f"(Your eyes, now: {self.facing()} Letters along the top, numbers down the side, for pointing ([eyes C3] in your reply turns the camera there while you talk)."
         if fresh and self.views:
             text += " " + self.views_text()
         self._given(frame)
@@ -1046,7 +1070,9 @@ class Eyes:
             return Seen("No picture came from the camera.", [])
         logger.info("👁️ she looks")
         self._given(frame)
-        return Seen(" ".join(filter(None, [said, "What's in front of you now.", self.facing()])), [with_grid(frame.jpeg)], frame)
+        glance = GLANCE if self.turning is not None and not self.watching else ""
+        return Seen(" ".join(filter(None, [said, "What's in front of you now.", self.facing(), glance])),
+                    [with_grid(frame.jpeg)], frame)
 
     async def _zoom(self, at: str) -> Seen:
         box = area(at)
@@ -1084,9 +1110,32 @@ class Eyes:
         note = limit_note(asked, (pan, tilt), " to put it in the middle")
         if abs(pan) < 2 and abs(tilt) < 2:
             return note
-        self._gaze = asyncio.create_task(self._centre(pan, tilt))
+        self._gaze, self._gaze_wait = asyncio.create_task(self._centre(pan, tilt)), SETTLE_WAIT_S
         return (f" The camera is turning {turned_words(pan, tilt)} to put it in the middle of your view.{note} "
                 "Squares you name still mean your last whole picture until you get a new one.")
+
+    def drift(self, where: str) -> bool:
+        """Her eyes wander while she talks ("[eyes C3]" in her reply): the camera turns to
+        that square of her last picture, or a saved view, in the background. Quietly nothing
+        when it can't, has only just drifted, or is busy. True when it turns."""
+        now, turning = time.monotonic(), self.turning
+        if (turning is None or not turning.by_camera or not turning.known or not self.feed.running or self.watching
+                or self._switch_state != "on" or self._lock.locked() or now - self._drifted_at < DRIFT_GAP_S
+                or (self._gaze is not None and not self._gaze.done())):
+            return False
+        box, view = area(where), self._view(where)
+        if box is not None:
+            self._follow(self._now_box(box))
+        elif view is not None:
+            pan, tilt = self.views[view]
+            pan, tilt = turning.room(pan - turning.pan, tilt + self.tune["level_tilt"] - turning.tilt)
+            if abs(pan) >= 2 or abs(tilt) >= 2:
+                self._gaze = asyncio.create_task(self._centre(pan, tilt))
+        if self._gaze is None or self._gaze.done():   # (in the middle already, or as far as it goes)
+            return False
+        self._gaze_wait, self._drifted_at = DRIFT_WAIT_S, now
+        logger.info(f"👁️ her eyes drift to {where.upper() if box is not None else view}")
+        return True
 
     async def _centre(self, pan: float, tilt: float) -> None:
         try:
@@ -1107,7 +1156,10 @@ class Eyes:
         words = to.strip().lower()
         if box is not None:   # centre that square (of her last picture)
             box = self._now_box(box)
-            asked = (((box[0] + box[2]) / 2 - 0.5) * t["h_fov"], (0.5 - (box[1] + box[3]) / 2) * t["v_fov"])
+            off = ((box[0] + box[2]) / 2 - 0.5, 0.5 - (box[1] + box[3]) / 2)
+            if max(map(abs, off)) <= CENTRE_OFF:   # (in the middle already: not worth the motor)
+                return await self._look_after_turn(f"{at.upper()} is in the middle already.")
+            asked = (off[0] * t["h_fov"], off[1] * t["v_fov"])
             moved = await turning.by(*asked)
             said = (f"Turned to centre {at.upper()} ({turned_words(*moved)})." if max(map(abs, moved)) >= 1
                     else "The camera didn't move.") + limit_note(asked, moved)

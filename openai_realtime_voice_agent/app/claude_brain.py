@@ -73,6 +73,7 @@ import aiohttp
 from app import memory
 from app.cameras import CAMERA_NAMES, CAMERAS
 from app.eyes import EYES, TOOL as EYES_TOOL, TOOL_NAME as EYES_TOOL_NAME
+from app.eyes_drift import DriftTags
 from app.ha_agent import HA_API, HAConversationAgent, _headers
 from app.pc_link import PC_LINK, WHAT as LOOK_KINDS
 from app.persona import CONFIG as PERSONA
@@ -513,8 +514,10 @@ class ClaudeBrain(HAConversationAgent):
         on_text = _ON_TEXT.get()
         spoken: list[str] = []
         state = {"new_round": False}
+        tags = DriftTags(EYES.drift)   # "[eyes C3]": her eyes wander while she talks (never spoken)
 
-        async def say(piece: str) -> None:
+        async def say(piece: str, last: bool = False) -> None:
+            piece = tags.end() if last else tags.feed(piece)
             if not piece:
                 return
             if state["new_round"] and spoken and not spoken[-1][-1:].isspace() and not piece[:1].isspace():
@@ -540,6 +543,8 @@ class ClaudeBrain(HAConversationAgent):
         for _ in range(MAX_ROUNDS):
             state["new_round"] = True
             message = await self._ask_claude(request, say if on_text else None)
+            if on_text:
+                await say("", last=True)
             used["rounds"] += 1
             usage = message.usage
             used["input"] += usage.input_tokens or 0
@@ -567,7 +572,8 @@ class ClaudeBrain(HAConversationAgent):
                 logger.warning(f"🧠✨ her answer stopped early: {message.stop_reason}")
             if on_text is not None:
                 return "".join(spoken).strip(), used
-            return "".join(b.text for b in message.content if b.type == "text").strip(), used
+            said = "".join(b.text for b in message.content if b.type == "text")
+            return (tags.feed(said) + tags.end()).strip(), used
         raise RuntimeError(f"no answer after {MAX_ROUNDS} calls")
 
     async def _use_tool(self, block, tools) -> dict:
