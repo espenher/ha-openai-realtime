@@ -11,6 +11,7 @@
   - Your phone: live view she can look through (the phone only sends a picture when she
     looks), and photos to show her.
   - Room camera (or webcam): her switch for it, and a preview only you see.
+  - Devices: which devices may use Lola's page, and letting a new one in (app/door.py).
   - Watch together: she watches a film with you (app/watch_mode.py), from the TV (the room
     camera turned to it, app/watch_room.py, or a webcam pointed at it) or from your PC
     screen. Here you start and stop it, set how chatty she is, pick the camera for the TV,
@@ -84,6 +85,12 @@
     vector-effect: non-scaling-stroke; }
   .handle { position: absolute; width: 30px; height: 30px; margin: -15px 0 0 -15px; border-radius: 50%; background: var(--accent);
     border: 3px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,.5); touch-action: none; cursor: grab; }
+  .device { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); }
+  .device > div { flex: 1; min-width: 0; }
+  .device small { display: block; color: var(--muted); font-size: 13px; }
+  .device code { font: 700 24px/1 ui-monospace, Consolas, monospace; letter-spacing: .12em; }
+  .device button { padding: 8px 12px; min-height: 40px; flex: none; }
+  .asking { background: var(--soft); border-radius: 12px; padding: 12px; margin-bottom: 12px; border: 0; flex-wrap: wrap; }
   .offline { position: sticky; top: 0; z-index: 2; background: var(--bad); color: #fff; text-align: center; font-size: 14px;
     padding: 6px; border-radius: 0 0 10px 10px; margin: -16px -16px 12px; }
 </style>
@@ -188,6 +195,14 @@
       </div>
       <p class="status" id="cornersStatus" role="status"></p>
     </div>
+  </section>
+
+  <section class="card" id="doorCard" hidden>
+    <header><h2>Devices</h2><span class="pill" id="doorState"></span></header>
+    <div id="doorAsking"></div>
+    <p class="hint" id="doorHint" style="margin-bottom: 12px"></p>
+    <div id="doorDevices"></div>
+    <p class="status" id="doorStatus" role="status"></p>
   </section>
 </main>
 
@@ -820,9 +835,79 @@ document.addEventListener("visibilitychange", () => {
 });
 window.addEventListener("pagehide", () => { if (stream) stopLive(); });
 
+// ---------- devices: the lock on Lola's page (app/door.py) ----------
+
+function when(seconds) {
+  const ago = Date.now() / 1000 - seconds;
+  if (ago < 3600) return "in the last hour";
+  if (ago < 86400) return `${Math.round(ago / 3600)} h ago`;
+  return new Date(seconds * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short" });
+}
+
+function element(tag, text, className) {
+  const made = document.createElement(tag);
+  if (text) made.textContent = text;   // (the names come from the devices: never as HTML)
+  if (className) made.className = className;
+  return made;
+}
+
+function doorButton(text, body, className) {
+  const button = element("button", text, className);
+  button.onclick = async () => {
+    if (body.do === "remove" && !confirm(`Remove ${body.name}? It has to be let in again to see Lola's page.`)) return;
+    button.disabled = true;
+    try {
+      const response = await call("door", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const reply = await response.json();
+      $("doorStatus").textContent = reply.ok ? "" : "That device has stopped asking. Try again from there.";
+      showDoor(reply);
+    } catch { $("doorStatus").textContent = "That didn't reach Lola's add-on."; button.disabled = false; }
+  };
+  return button;
+}
+
+let shownDoor = "";
+function showDoor(door) {
+  if (!door.devices || JSON.stringify(door) === shownDoor) return;   // (not redrawn under his finger)
+  shownDoor = JSON.stringify(door);
+  const card = $("doorCard");
+  card.hidden = false;
+  $("doorState").textContent = !door.locked ? "Unlocked" : door.asking.length ? `${door.asking.length} asking` : "Locked";
+  $("doorState").className = "pill" + (!door.locked ? "" : door.asking.length ? " look" : " on");
+  $("doorHint").textContent = !door.locked
+    ? "The lock is off in the add-on's settings: anything on your network can use Lola's page and voice link."
+    : "Only these devices can use Lola's page. A new one shows a code: let it in only if it's yours and the code matches."
+      + (door.voice.length ? ` The voice link only answers ${door.voice.join(", ")}.` : "");
+  $("doorAsking").replaceChildren(...door.asking.map(ask => {
+    const row = element("div", "", "device asking"), text = element("div");
+    text.append(element("code", ask.code), element("small", `${ask.name} · ${ask.address}`));
+    row.append(text, doorButton("Refuse", { do: "refuse", id: ask.id }), doorButton("Let in", { do: "let_in", id: ask.id }, "primary"));
+    return row;
+  }));
+  $("doorDevices").replaceChildren(...door.devices.map(device => {
+    const row = element("div", "", "device"), text = element("div", device.name);
+    text.append(element("small", `${device.address} · used ${when(device.seen)}`));
+    row.append(text, doorButton("Remove", { do: "remove", id: device.id, name: device.name }));
+    return row;
+  }));
+  const main = document.querySelector("main");
+  if (door.asking.length) main.insertBefore(card, $("offline").nextSibling);   // someone's asking: first
+  else main.append(card);
+}
+
+async function refreshDoor() {
+  if (document.hidden) return;
+  try {
+    const response = await call("door", { cache: "no-store" });
+    if (response.ok) showDoor(await response.json());
+  } catch { /* the socket says when it's gone */ }
+}
+
 showPhone();
 connect();
 setInterval(refresh, 20000);
+refreshDoor();
+setInterval(refreshDoor, 3000);
 </script>
 </body>
 </html>

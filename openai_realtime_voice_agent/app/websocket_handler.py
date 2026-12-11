@@ -27,6 +27,7 @@ from app.avatar import HUB as AVATAR, AvatarTags, AvatarTap
 from app.avatar_body import TOUCH_NOTE_S, avatar_instructions, body_tag_action, describe_activity
 from app.cameras import CAMERAS
 from app.claude_brain import DIRECT, Brains
+from app.door import DOOR
 from app.eyes import EYES
 from app.ha_agent import MODE as AGENT_MODE, AgentReplies
 from app import memory
@@ -449,8 +450,26 @@ class WebSocketHandler:
             )
         )
         
+        self._lock(self.transport)
+
         logger.info(f"✅ WebSocket transport created - will listen on ws://{self.host}:{self.port}/")
         return self.transport
+
+    @staticmethod
+    def _lock(transport: WebsocketServerTransport) -> None:
+        """Only Espen's voice device may use the voice link (door.py). Checked before pipecat sees
+        the connection, because pipecat drops the device it has for any new one."""
+        voice_input = transport.input()
+        answer = voice_input._client_handler
+
+        async def locked(websocket):
+            address = (websocket.remote_address or ("?",))[0]
+            if not await DOOR.voice_allowed(address):
+                await websocket.close(1008, "not let in")
+                return
+            await answer(websocket)
+
+        voice_input._client_handler = locked
     
     def build_pipeline(
         self,

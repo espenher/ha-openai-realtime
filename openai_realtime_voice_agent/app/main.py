@@ -21,6 +21,7 @@ from app.persona import CONFIG as PERSONA, SECOND as PERSONA_SECOND, STATE as PE
 from app.active_mode import ACTIVE
 from app.pc_link import PC_LINK
 from app.cameras import CAMERAS
+from app.door import DOOR
 from app.eyes import EYES
 from app.work_status import WORK
 from app.transcribe import PROMPT as TRANSCRIPTION_PROMPT
@@ -923,6 +924,8 @@ class Application:
                 await AVATAR.start(avatar_port)
             except Exception as e:
                 logger.warning(f"🧍 Avatar page could not start on port {avatar_port}: {e!r}")
+
+        asyncio.create_task(DOOR.introduce_voice())   # the lock on the page and the voice link (door.py)
 
         # Her camera page: the add-on's panel in Home Assistant (ingress), see cameras.py.
         try:

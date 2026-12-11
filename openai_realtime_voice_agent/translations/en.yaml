@@ -319,6 +319,13 @@ configuration:
       Optional binary_sensor for the camera's person detection: what gives her
       a look of her own. Empty = found next to the camera entity if there is
       one, else a big change in the picture.
+  lola_door_lock:
+    name: "🚪 Lock"
+    description: >-
+      Only devices you've let in can use Lola's page, and only your voice
+      device can use the voice link. New devices show a code: let them in
+      from "Lola camera" in Home Assistant. Turning this off opens both to
+      everything on your network. Empty = on.
   main_persona_enabled:
     name: "👥 Persona · Main persona in use"
     description: >-

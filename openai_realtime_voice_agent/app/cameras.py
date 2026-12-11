@@ -49,6 +49,7 @@ import aiohttp
 from aiohttp import WSMsgType, web
 
 from app import ha_agent
+from app.door import DOOR
 from app.eyes import EYES
 from app.pc_link import PC_LINK, save_look_files
 from app.watch_mode import CHATTINESS, PLACES, TV_CAMERAS, WATCH
@@ -114,6 +115,8 @@ class Cameras:
         app.router.add_post("/eyes/tune", self._eyes_tune_route)
         app.router.add_post("/eyes/measure", self._eyes_measure_route)
         app.router.add_get("/eyes/onvif", self._eyes_onvif_route)
+        app.router.add_get("/door", self._door_route)
+        app.router.add_post("/door", self._door_answer_route)
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
         await web.TCPSite(runner, "0.0.0.0", port).start()
@@ -317,6 +320,21 @@ class Cameras:
         except (ValueError, TypeError):
             return web.json_response({"ok": False, "message": "Say how far: pan and tilt in degrees."}, status=400)
         return web.json_response(await EYES.page_turn(pan, tilt))
+
+    # The lock on her page (door.py): which devices are in, and which ask to be.
+
+    async def _door_route(self, request: web.Request) -> web.Response:
+        return web.json_response(DOOR.status())
+
+    async def _door_answer_route(self, request: web.Request) -> web.Response:
+        """POST /door {do: let_in | refuse | remove, id}"""
+        try:
+            sent = await request.json()
+            do, device = sent["do"], str(sent["id"])
+        except (ValueError, KeyError, TypeError):
+            return web.json_response({"ok": False, "message": "Nothing to do."}, status=400)
+        ok = DOOR.remove(device) if do == "remove" else DOOR.answer(device, do == "let_in")
+        return web.json_response({"ok": ok, **DOOR.status()})
 
     # Her eyes (eyes.py), for checking the camera's numbers: numbers only, never a picture.
 

@@ -52,6 +52,7 @@ from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
 from app import memory, room_publish, work_memory
 from app.active_mode import ACTIVE
+from app.door import DOOR
 from app.mic_test import MIC_TEST
 from app.pc_link import PC_LINK
 from app.watch_mode import WATCH
@@ -175,7 +176,10 @@ class AvatarHub:
     # ---------- server ----------
     async def start(self, port: int) -> None:
         await asyncio.to_thread(self._move_old_uploads)
-        app = web.Application(client_max_size=MAX_UPLOAD_BYTES)
+        # (DOOR.guard: only devices Espen has let in get any of this, see door.py)
+        app = web.Application(client_max_size=MAX_UPLOAD_BYTES, middlewares=[DOOR.guard])
+        DOOR.add_routes(app)
+        DOOR.on_removed = self.close_pages
         app.router.add_get("/", self._index)
         app.router.add_get("/static/{name}", self._static)
         app.router.add_get("/files", self._list_files)
@@ -215,6 +219,11 @@ class AvatarHub:
         await web.TCPSite(runner, "0.0.0.0", port).start()
         logger.info(f"🧍 Avatar page on port {port} (models from {self._media_dir()})")
         asyncio.create_task(self._watch_looks())
+
+    async def close_pages(self) -> None:
+        """Hang up on every open page (a device was removed: the others connect again by themselves)."""
+        for ws in list(self._clients):
+            await ws.close()
 
     @staticmethod
     def _move_old_uploads() -> None:
