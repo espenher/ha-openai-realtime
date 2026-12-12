@@ -14,6 +14,8 @@ How it goes
 - A picture to send comes from the camera's full (4K) stream, cut out by the corners and
   straightened to 640x360, so the film is sharp even though the TV is a small part of the
   room. When the full stream doesn't answer, it's cut from the small picture instead.
+- While the subtitles are read (subtitles.py, on unless switched off on the camera page), the
+  full stream stays open for that, and the pictures are cut from it.
 
 Nothing here is kept: each picture goes to watch_mode.py, which keeps the newest two.
 """
@@ -27,6 +29,7 @@ import time
 from typing import TYPE_CHECKING
 
 from app import eyes as eyes_mod
+from app.subtitles import SUBTITLES
 
 try:
     from PIL import Image
@@ -110,9 +113,20 @@ class RoomTV:
             return problem
         self.sent = self.sharp = 0
         self._task = asyncio.create_task(self._run(watch))
+        self.subtitles(watch)
         return ""
 
+    def subtitles(self, watch: "WatchMode") -> None:
+        """Read the subtitles while watching, unless switched off (also when that changes)."""
+        if self.running and watch.settings.get("subtitles", True):
+            if not SUBTITLES.running:
+                SUBTITLES.reset_counts()
+                SUBTITLES.start(watch, self.eyes)
+        elif SUBTITLES.running:
+            asyncio.create_task(SUBTITLES.stop())
+
     async def stop(self) -> None:
+        await SUBTITLES.stop()
         task, self._task = self._task, None
         if task is not None and task is not asyncio.current_task():
             task.cancel()
@@ -165,6 +179,9 @@ class RoomTV:
 
     async def _sharp(self, corners) -> bytes | None:
         """The TV from the camera's full stream, cut out and straightened."""
+        jpeg = SUBTITLES.latest_tv()   # (the full stream is open already for the subtitles)
+        if jpeg is not None:
+            return jpeg
         full = await eyes_mod.full_picture(self.eyes.full_url)
         if full is None:
             return None

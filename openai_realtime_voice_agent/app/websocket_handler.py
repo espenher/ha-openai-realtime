@@ -1033,6 +1033,14 @@ class WebSocketHandler:
 
         WATCH.on_remark = _watch_remark
 
+        async def _watch_notes(request: str) -> str | None:
+            """Watching stopped (watch_mode.py): her notes on the show, never said aloud."""
+            if ha_agent is None or not await DIRECT.wanted():
+                return None
+            return await ha_agent.direct.quiet_request(request, "show notes")
+
+        WATCH.on_notes = _watch_notes
+
         async def _eyes_look(text: str, picture: bytes) -> str:
             """Her eyes caught something between turns in active mode (eyes.py): a turn of her
             own with the picture, only if she's free right now."""

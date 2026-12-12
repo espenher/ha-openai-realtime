@@ -57,8 +57,9 @@
   button.primary, .button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
   button:disabled { opacity: .45; cursor: default; }
   .file { position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; }
-  input[type=text] { width: 100%; font: inherit; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--line);
+  input[type=text], textarea { width: 100%; font: inherit; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--line);
     background: var(--bg); color: var(--text); }
+  textarea { resize: vertical; min-height: 12em; line-height: 1.45; }
   .hint { color: var(--muted); font-size: 14px; margin: 10px 0 0; }
   .status { font-size: 14px; margin: 10px 0 0; min-height: 1.4em; }
   .status.ok { color: var(--ok); } .status.bad { color: var(--bad); } .status.wait { color: var(--muted); }
@@ -145,8 +146,13 @@
         <option value="normal">Now and then</option>
         <option value="chatty">More often</option>
       </select></label>
+      <label id="watchSubsRow">Subtitles<select id="watchSubs">
+        <option value="on">She reads them</option>
+        <option value="off">Off</option>
+      </select></label>
       <label class="wide">What you're watching (optional)<input type="text" id="watchTitle" maxlength="120"
-        placeholder="e.g. Alien (1979)" enterkeyhint="done" autocomplete="off"></label>
+        placeholder="e.g. Alien (1979)" enterkeyhint="done" autocomplete="off" list="showTitles"></label>
+      <datalist id="showTitles"></datalist>
     </div>
     <div class="row"><button class="primary" id="watchBtn">Start watching</button>
       <button id="watchNew" hidden>New film instead</button></div>
@@ -195,6 +201,22 @@
       </div>
       <p class="status" id="cornersStatus" role="status"></p>
     </div>
+  </section>
+
+  <section class="card" id="showsCard" hidden>
+    <header><h2>Her notes on what you've watched</h2><span class="pill" id="showsCount"></span></header>
+    <p class="hint">Lola writes these herself when you stop watching, and gets them back when you watch the same
+      title again. Fix a title or a mistake here, or delete them.</p>
+    <div id="showsList" style="margin-top: 12px"></div>
+    <div id="showEdit" hidden>
+      <div class="fields">
+        <label class="wide">Title<input type="text" id="showTitle" maxlength="120" autocomplete="off"></label>
+        <label class="wide">Her notes<textarea id="showText" rows="12"></textarea></label>
+      </div>
+      <div class="row"><button class="primary" id="showSave">Save</button><button id="showClose">Close</button>
+        <button id="showDelete">Delete</button></div>
+    </div>
+    <p class="status" id="showsStatus" role="status"></p>
   </section>
 
   <section class="card" id="doorCard" hidden>
@@ -554,6 +576,8 @@ function showWatch(watch) {
   $("tvCameraRow").hidden = !watch.room_usable;
   if (document.activeElement !== $("tvCamera") && watch.tv_camera) $("tvCamera").value = watch.tv_camera;
   const room = roomTV();
+  $("watchSubsRow").hidden = !(tv && room);
+  if (document.activeElement !== $("watchSubs")) $("watchSubs").value = watch.subtitles === false ? "off" : "on";
   $("watchHint").textContent = !tv
     ? "From your PC screen (Lola PC). Netflix and the like in a browser can come out black."
     : room ? "From the room camera (its switch above has to be on). It turns to the TV and stays there while you watch."
@@ -563,7 +587,10 @@ function showWatch(watch) {
   $("watchNow").hidden = !on;
   if (on) {
     $("watchCounts").textContent = `${watch.pictures} picture${watch.pictures === 1 ? "" : "s"} so far, ` +
-      `${watch.remarks} remark${watch.remarks === 1 ? "" : "s"}.` + (watch.dark ? " The picture is black right now: is the TV on?" : "");
+      (watch.reading || watch.lines ? `${watch.lines} subtitle line${watch.lines === 1 ? "" : "s"} read, ` : "") +
+      `${watch.remarks} remark${watch.remarks === 1 ? "" : "s"}.` +
+      (watch.her_notes ? " She has her notes on it from before." : "") +
+      (watch.dark ? " The picture is black right now: is the TV on?" : "");
     const img = $("watchImg");
     if (watch.pictures && img.dataset.n !== String(watch.pictures)) {
       img.dataset.n = String(watch.pictures);
@@ -809,6 +836,7 @@ $("previewBtn").onclick = preview;
 $("watchBtn").onclick = () => setWatching(!(status && status.watch && status.watch.on));
 $("watchNew").onclick = forgetFilm;
 $("watchChatty").onchange = event => watchSettings({ chattiness: event.target.value });
+$("watchSubs").onchange = event => watchSettings({ subtitles: event.target.value === "on" });
 $("watchWhere").onchange = () => {
   if (status && status.watch && status.watch.on) setWatching(true);   // (switches where she watches)
   else { wherePicked = true; showWatch({ ...(status && status.watch || {}), where: $("watchWhere").value }); }
@@ -831,7 +859,7 @@ setInterval(() => showWatchClock(), 1000);
 // The phone stops the camera in the background anyway: say so, and start again on return.
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) { if (stream) stopLive(); }
-  else { if (wantLive && !stream) startLive(); refresh(); }
+  else { if (wantLive && !stream) startLive(); refresh(); refreshShows(); }
 });
 window.addEventListener("pagehide", () => { if (stream) stopLive(); });
 
@@ -903,9 +931,80 @@ async function refreshDoor() {
   } catch { /* the socket says when it's gone */ }
 }
 
+// ---------- her notes on what you've watched (app/show_notes.py) ----------
+
+let shows = [], editing = null;   // the notes listed, and the one open to fix
+
+function showShows(list) {
+  shows = list || [];
+  $("showsCard").hidden = !shows.length;
+  $("showsCount").textContent = shows.length ? String(shows.length) : "";
+  $("showTitles").replaceChildren(...shows.map(show => { const option = element("option"); option.value = show.title; return option; }));
+  $("showsList").replaceChildren(...shows.map(show => {
+    const row = element("div", "", "device"), text = element("div", show.title || "Untitled");   // (her words: never as HTML)
+    text.append(element("small", `last ${show.updated}`));
+    const open = element("button", "Open");
+    open.onclick = () => openShow(show.id);
+    row.append(text, open);
+    return row;
+  }));
+  if (editing && !shows.some(show => show.id === editing)) closeShow();
+}
+
+function openShow(id) {
+  const show = shows.find(s => s.id === id);
+  if (!show) return;
+  editing = id;
+  $("showTitle").value = show.title;
+  $("showText").value = show.notes;
+  $("showEdit").hidden = false;
+  $("showsStatus").textContent = "";
+  $("showTitle").scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+
+function closeShow() { editing = null; $("showEdit").hidden = true; }
+
+async function changeShow(body) {
+  const out = $("showsStatus");
+  out.className = "status wait";
+  out.textContent = body.do === "delete" ? "Deleting…" : "Saving…";
+  try {
+    const response = await call("shows", json(body));
+    const reply = await response.json();
+    out.className = "status " + (reply.ok ? "ok" : "bad");
+    out.textContent = reply.message || "";
+    if (reply.ok && body.do === "delete") closeShow();
+    showShows(reply.shows);
+  } catch {
+    out.className = "status bad";
+    out.textContent = "Couldn't reach Lola's add-on.";
+  }
+}
+
+async function refreshShows(always = false) {
+  if (document.hidden && !always) return;
+  try {
+    const response = await call("shows", { cache: "no-store" });
+    if (response.ok) showShows((await response.json()).shows);
+  } catch { /* the socket says when it's gone */ }
+}
+
+$("showSave").onclick = () => {
+  if (editing) changeShow({ do: "save", id: editing, title: $("showTitle").value.trim(), notes: $("showText").value });
+};
+$("showClose").onclick = closeShow;
+$("showDelete").onclick = () => {
+  const show = shows.find(s => s.id === editing);
+  if (show && confirm(`Delete her notes on ${show.title || "this"}? She won't remember it next time you watch it.`)) {
+    changeShow({ do: "delete", id: editing });
+  }
+};
+
 showPhone();
 connect();
 setInterval(refresh, 20000);
+refreshShows(true);
+setInterval(refreshShows, 30000);
 refreshDoor();
 setInterval(refreshDoor, 3000);
 </script>

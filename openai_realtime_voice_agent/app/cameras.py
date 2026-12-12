@@ -48,7 +48,7 @@ from typing import Awaitable, Callable
 import aiohttp
 from aiohttp import WSMsgType, web
 
-from app import ha_agent
+from app import ha_agent, show_notes
 from app.door import DOOR
 from app.eyes import EYES
 from app.pc_link import PC_LINK, save_look_files
@@ -115,6 +115,8 @@ class Cameras:
         app.router.add_post("/eyes/tune", self._eyes_tune_route)
         app.router.add_post("/eyes/measure", self._eyes_measure_route)
         app.router.add_get("/eyes/onvif", self._eyes_onvif_route)
+        app.router.add_get("/shows", self._shows_route)
+        app.router.add_post("/shows", self._shows_change_route)
         app.router.add_get("/door", self._door_route)
         app.router.add_post("/door", self._door_answer_route)
         runner = web.AppRunner(app, access_log=None)
@@ -257,15 +259,16 @@ class Cameras:
         return web.json_response({"ok": ok, "message": message, **await self.status()})
 
     async def _watch_settings_route(self, request: web.Request) -> web.Response:
-        """POST /watch/settings {chattiness, tv_camera, corners | whole, room_corners | room_whole}.
-        The room camera's corners are saved with where it points now (the TV's view)."""
+        """POST /watch/settings {chattiness, tv_camera, corners | whole, room_corners | room_whole,
+        subtitles}. The room camera's corners are saved with where it points now (the TV's view)."""
         data = await request.json()
         room = data.get("room_corners") is not None or bool(data.get("room_whole"))
         WATCH.change(chattiness=data.get("chattiness") if data.get("chattiness") in CHATTINESS else None,
                      corners=data.get("corners"), whole=bool(data.get("whole")),
                      tv_camera=data.get("tv_camera") if data.get("tv_camera") in TV_CAMERAS else None,
                      room_corners=data.get("room_corners"), room_whole=bool(data.get("room_whole")),
-                     room_view=await EYES.position() if room else None)
+                     room_view=await EYES.position() if room else None,
+                     subtitles=data.get("subtitles") if isinstance(data.get("subtitles"), bool) else None)
         status = await self.status()
         await self._send_status(status)
         return web.json_response(status)
@@ -322,6 +325,21 @@ class Cameras:
         return web.json_response(await EYES.page_turn(pan, tilt))
 
     # The lock on her page (door.py): which devices are in, and which ask to be.
+
+    async def _shows_route(self, request: web.Request) -> web.Response:
+        """GET /shows: her notes on what they've watched (Espen only: to fix or delete them)."""
+        return web.json_response({"shows": show_notes.for_page()}, headers={"Cache-Control": "no-store"})
+
+    async def _shows_change_route(self, request: web.Request) -> web.Response:
+        """POST /shows {do: save, id, title, notes} | {do: delete, id}."""
+        try:
+            body = await request.json()
+        except ValueError:
+            return web.json_response({"ok": False, "message": "Not JSON."}, status=400)
+        ok, message = show_notes.change_from_page(body if isinstance(body, dict) else {})
+        if ok and WATCH.title:
+            WATCH._find_notes()   # (the film on now may be the one changed)
+        return web.json_response({"ok": ok, "message": message, "shows": show_notes.for_page()})
 
     async def _door_route(self, request: web.Request) -> web.Response:
         return web.json_response(DOOR.status())

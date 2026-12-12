@@ -37,8 +37,10 @@ cameras.py), and a photo he sends her from his phone comes with the turn itself
 (Brains.ask(images=...)). That replaces his look_at_camera script while this brain answers.
 
 She can watch a film with him (watch_together; see watch_mode.py). While they watch, each
-turn brings the film's newest notes and pictures, her conversation stays open longer, and
-its cache lasts an hour.
+turn brings the film's newest notes, subtitles and pictures, her conversation stays open
+longer, and its cache lasts an hour. When they stop, she writes her notes on the show
+(quiet_request: in her conversation, never said aloud), and the same tool reads them later
+(show_notes.py).
 
 With the room camera set up as her eyes (eyes.py), she has her eyes tool (look, zoom, turn,
 look around, saved views; the room webcam then leaves look_through_camera), and in active
@@ -70,11 +72,11 @@ from typing import Any, Awaitable, Callable
 
 import aiohttp
 
-from app import memory
+from app import memory, show_notes
 from app.cameras import CAMERA_NAMES, CAMERAS
 from app.eyes import EYES, TOOL as EYES_TOOL, TOOL_NAME as EYES_TOOL_NAME
 from app.eyes_drift import DriftTags
-from app.ha_agent import HA_API, HAConversationAgent, _headers
+from app.ha_agent import HA_API, HAConversationAgent, _headers, _speech
 from app.pc_link import PC_LINK, WHAT as LOOK_KINDS
 from app.persona import CONFIG as PERSONA
 from app.watch_mode import WATCH
@@ -170,11 +172,13 @@ WATCH_TOOL = {
         "screen; leave it out to use the last place. title: "
         "the film's or show's name, if you know it (also to set it while watching). Use 'stop' "
         "when you're done watching or taking a break. Starting again within a few hours carries "
-        "on with the same film and its notes, unless you give a different title."),
+        "on with the same film and its notes, unless you give a different title. When you stop, "
+        "you write your own notes on it, and they come back when you watch it again. 'notes' "
+        "(with title) reads them any time, e.g. when Espen brings up something you watched."),
     "input_schema": {
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["start", "stop"]},
+            "action": {"type": "string", "enum": ["start", "stop", "notes"]},
             "where": {"type": "string", "enum": ["tv", "pc"]},
             "title": {"type": "string"},
         },
@@ -641,6 +645,8 @@ class ClaudeBrain(HAConversationAgent):
         return [CAMERA_TOOL, WATCH_TOOL]
 
     async def _watch(self, arguments: dict) -> str:
+        if arguments.get("action") == "notes":
+            return show_notes.read(str(arguments.get("title") or WATCH.title or ""))
         if arguments.get("action") == "stop":
             if not WATCH.on:
                 return "You weren't watching anything."
@@ -649,6 +655,20 @@ class ClaudeBrain(HAConversationAgent):
         title = arguments.get("title")
         ok, said = await WATCH.start(arguments.get("where"), str(title) if title is not None else None)
         return said if ok else f"Couldn't start watching: {said}"
+
+    async def quiet_request(self, text: str, kind: str) -> str:
+        """A request that's never said aloud (her notes on a show, watch_mode.py): in her
+        conversation if one is open, after any turn going on. Returns her reply. (Not her
+        conversation's own turn: it doesn't keep the conversation open.)"""
+        _ON_TEXT.set(None)
+        _SHOWN.set(())
+        _EYES_TURN.set(False)
+        async with self._lock:
+            conversation = self._conversation_id
+            data = await self._send(text, conversation)
+            reply = _speech(data)
+            memory.log_turn(data.get("conversation_id") or conversation, kind, "", text, reply)
+            return reply
 
     def _idle_s(self) -> float:
         """While they watch a film (and early in a break), her conversation stays open between remarks."""

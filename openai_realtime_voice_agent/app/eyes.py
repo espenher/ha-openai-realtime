@@ -384,8 +384,11 @@ def _input_args(url: str) -> list[str]:
 class Feed:
     """The camera's small stream, FEED_FPS pictures a second, while it's wanted."""
 
-    def __init__(self, url: str) -> None:
+    def __init__(self, url: str, filters: str = "", quality: int = 5, name: str = "the camera's stream") -> None:
         self.url = url
+        self.filters = filters   # ffmpeg's -vf (default: FEED_FPS pictures a second, GLIMPSE_WIDTH wide)
+        self.quality = quality   # its JPEG quality (-q:v: 2 best, 31 worst)
+        self.name = name         # for the log
         self.frames: deque[Frame] = deque()
         self.wanted = False
         self._task: asyncio.Task | None = None
@@ -442,13 +445,13 @@ class Feed:
             if not self.wanted:
                 return
             failures = failures + 1 if time.monotonic() - started < 30 else 1
-            logger.warning(f"👁️ the camera's stream stopped{': ' + error if error else ''}; again in {min(30, 3 * failures)}s")
+            logger.warning(f"👁️ {self.name} stopped{': ' + error if error else ''}; again in {min(30, 3 * failures)}s")
             await asyncio.sleep(min(30, 3 * failures))
 
     async def _read_once(self) -> str:
         args = [FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin", "-fflags", "nobuffer",
-                *_input_args(self.url), "-an", "-vf", f"fps={FEED_FPS},scale={GLIMPSE_WIDTH}:-2",
-                "-c:v", "mjpeg", "-q:v", "5", "-f", "image2pipe", "-"]
+                *_input_args(self.url), "-an", "-vf", self.filters or f"fps={FEED_FPS},scale={GLIMPSE_WIDTH}:-2",
+                "-c:v", "mjpeg", "-q:v", str(self.quality), "-f", "image2pipe", "-"]
         try:
             self._proc = await asyncio.create_subprocess_exec(
                 *args, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)

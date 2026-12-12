@@ -19,6 +19,17 @@ How it goes
   hasn't had yet. She says something short, or answers [quiet].
 - When he talks to her while they watch, her turn gets the same (for_turn), so she knows
   what's on.
+- With the room camera, the subtitles are read off the TV too (subtitles.py), every line as
+  it comes (heard_line). They go to the watcher with its next picture, and to her with her
+  next turn, in quotes among the notes.
+- The watcher also keeps a short story so far (STORY_PROMPT), written again every
+  STORY_EVERY notes or STORY_LINES lines. It gets that with each picture, so it keeps the
+  names straight, and she gets it when there's more that's new than a turn should carry
+  (TURN_ITEMS), e.g. in a new conversation.
+- When watching stops (a break too), she writes her notes on the show in her own
+  conversation, never out loud (NOTES_REQUEST through on_notes; show_notes.py keeps them per
+  title). Starting the same title again gives them back to her with her first turn, and to
+  the watcher.
 - While they watch, her conversation stays open (WATCH_IDLE_S), so she remembers the film
   so far and what she said. Its cache lasts an hour (claude_brain.py), which is cheaper for
   turns minutes apart.
@@ -33,17 +44,19 @@ conversation stays open too, so she still has what she said.
 
 Settings kept in /data/watch.json: where (tv/pc), which camera watches the TV (tv_camera:
 room or webcam), the TV's corners in each (corners: webcam; room_corners and room_view: the
-room camera), how chatty she is.
+room camera), how chatty she is, and whether the subtitles are read (subtitles).
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import difflib
 import json
 import logging
 import os
 import pathlib
+import re
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -51,7 +64,9 @@ from typing import Awaitable, Callable
 
 from aiohttp import web
 
+from app import memory, show_notes
 from app.pc_link import PC_LINK
+from app.subtitles import SUBTITLES
 from app.watch_room import ROOM_TV
 
 logger = logging.getLogger(__name__)
@@ -71,6 +86,15 @@ WATCH_IDLE_S = 1800            # her conversation stays open this long between t
 FIRST_REMARK_S = 120           # no remarks in the first two minutes (titles, settling in)
 NOTES_PER_LOOK = 10            # recent notes the watcher gets with each picture
 NEWEST_PICTURES = 2            # pictures that come with her turn
+LINES_PER_LOOK = 30            # subtitle lines the watcher gets with a picture (the newest since the one before)
+SAME_LINE = 0.8                # this like one of the last few subtitle lines: the same line read again
+STORY_EVERY = 20               # notes...
+STORY_LINES = 80               # ...or subtitle lines since the story so far was last written: write it again
+STORY_ITEMS = 400              # the most notes and lines it's written from at once
+STORY_CHARS = 3000
+TURN_ITEMS = 150               # notes and lines a turn of hers carries at most (before them: the story so far)
+EARLIER_CHARS = 2000           # her notes from before, as the watcher gets them
+MIN_NOTES_FOR_NOTES = 3        # watched less than this many pictures: no notes on the show
 CHATTINESS = {                 # moment needed (0-3), and seconds since her last remark
     "quiet": (3, 900),
     "normal": (2, 360),
@@ -84,16 +108,35 @@ BASE_URL_ENV = "LOLA_BRAIN_BASE_URL"    # (tests)
 WATCHER_PROMPT = (
     "You help someone keep track of a film or show while it plays. Each message has one new "
     "picture from it: a photo of the TV taken from the sofa, or a screenshot. It may come with "
-    "the title and the notes so far. Reply with JSON only:\n"
+    "the title, the story so far, the notes so far, and the subtitles shown since the last "
+    "picture (read off the TV, so a word may be wrong). Reply with JSON only:\n"
     "- seen: one short line (under 20 words) on what's on screen now. Be concrete: who, "
-    "where, what's happening, and any on-screen text that matters. Use names from the notes "
-    "when it's clearly the same person.\n"
+    "where, what's happening, and any on-screen text that matters. Use names from the story, "
+    "notes and subtitles when it's clearly the same person.\n"
     "- moment: 0 nothing new; 1 a new scene or small change; 2 something a viewer might "
-    "remark on (a striking image, a funny, tense or sad moment, an important new character); "
-    "3 a big moment (a twist, a death, a shock, a reveal, the end credits).\n"
+    "remark on (a striking image or line, a funny, tense or sad moment, an important new "
+    "character); 3 a big moment (a twist, a death, a shock, a reveal, the end credits). Count "
+    "what's said in the subtitles too.\n"
     "- why: a few words on what makes it a moment; empty when moment is 0.\n"
-    "Describe only what the picture and notes show. Don't guess at the plot. A picture that "
-    "is dark, blurry or only shows a menu or an ad is moment 0, and seen says so.")
+    "Describe only what the picture, notes and subtitles show. Don't guess at the plot. A "
+    "picture that is dark, blurry or only shows a menu or an ad is moment 0, and seen says so.")
+
+# The story so far, for the watcher and for her (see the module docstring).
+STORY_PROMPT = (
+    "You keep a running summary of a film or show for someone watching along. You get the "
+    "summary so far and what has happened since: notes on what was on screen (one per "
+    "picture) and the subtitles (read off the TV, so a word may be wrong). Reply with the new "
+    "summary only, under 250 words: who's who (names, and how they're connected), what has "
+    "happened so far, and what's going on now. Only what the notes and subtitles show: never "
+    "add what you may know about this film or show from elsewhere, so nothing is given away.")
+
+# Her notes on the show when watching stops: asked in her own conversation, never said aloud.
+NOTES_REQUEST = (
+    "(Not said by the user, and not said aloud: you've stopped watching {what} with Espen, for "
+    "now. Write your notes on it for yourself, so you can pick it up next time, even weeks from "
+    "now: what has happened so far (by episode, if you know them), who's who, where you "
+    "stopped, and what you think of it so far.{earlier} Under 300 words. Start with a line "
+    "\"Title: \" and its title{unsure}. If there's nothing worth keeping, reply only: nothing.)")
 NOTE_SCHEMA = {
     "type": "object",
     "properties": {"seen": {"type": "string"}, "moment": {"type": "integer"}, "why": {"type": "string"}},
@@ -119,6 +162,12 @@ class Note:
     why: str = ""   # what makes it a moment (for her remark)
 
 
+@dataclass
+class Line:
+    at_s: float     # seconds into watching
+    text: str       # a subtitle, as read off the TV
+
+
 def clock(seconds: float) -> str:
     seconds = int(seconds)
     h, m, s = seconds // 3600, seconds // 60 % 60, seconds % 60
@@ -128,7 +177,7 @@ def clock(seconds: float) -> str:
 class WatchMode:
     def __init__(self) -> None:
         self.settings = {"where": "tv", "corners": None, "chattiness": "normal",
-                         "tv_camera": None, "room_view": None, "room_corners": None}
+                         "tv_camera": None, "room_view": None, "room_corners": None, "subtitles": True}
         self._load()
         self.on = False
         self.where = self.settings["where"]
@@ -136,6 +185,9 @@ class WatchMode:
         self.title = ""
         self.started = 0.0          # time.monotonic()
         self.notes: list[Note] = []
+        self.lines: list[Line] = []    # the subtitles read so far (subtitles.py)
+        self.story = ""                # the story so far, as the watcher keeps it (STORY_PROMPT)
+        self.earlier: dict | None = None   # her notes on this title from before (show_notes.py)
         self.pictures = 0
         self.remarks = 0
         self.dark = False           # LolaPC says the picture is black (TV off?)
@@ -144,6 +196,13 @@ class WatchMode:
         self._heard_pc = 0.0
         self._newest: deque[tuple[float, bytes]] = deque(maxlen=NEWEST_PICTURES)
         self._told = 0              # notes her conversation has had
+        self._told_lines = 0        # ... and subtitle lines
+        self._gave_notes = False    # ... and whether it has had her notes on this title from before
+        self._lines_to_watcher = 0  # subtitle lines the watcher has had
+        self._story_upto = (0, 0)   # the notes and lines the story so far covers
+        self._storying: asyncio.Task | None = None
+        self._noted_upto = (0, 0)   # the notes and lines when she last wrote her notes on the show
+        self._film = 0              # counts films started (a story written for the last one is dropped)
         self._shown_at = -1.0       # the newest picture she's had (seconds into watching)
         self._asked_at = 0.0        # when she last got a turn to remark (time.monotonic())
         self._wait_s = 0.0          # ...and how long until the next one may come
@@ -151,11 +210,13 @@ class WatchMode:
         self._pending: tuple[float, bytes] | None = None
         self._looking: asyncio.Task | None = None
         self._minder: asyncio.Task | None = None
-        self._used = {"looks": 0, "input": 0, "output": 0}
+        self._used = {"looks": 0, "story": 0, "input": 0, "output": 0}
         self._client = None
         self._structured = True     # the watcher answers in checked JSON (output_config.format)
         # Set by websocket_handler: give her a turn to remark → "ok…", "quiet", "busy"…
         self.on_remark: Callable[[str], Awaitable[str]] | None = None
+        # Set by websocket_handler: ask her for her notes on the show (not said aloud) → her reply, or None.
+        self.on_notes: Callable[[str], Awaitable[str | None]] | None = None
         # Set by cameras.py: tell the camera page something changed.
         self.on_change: Callable[[], Awaitable[None]] | None = None
 
@@ -175,6 +236,8 @@ class WatchMode:
             self.settings["tv_camera"] = saved["tv_camera"]
         self.settings["room_view"] = _view(saved.get("room_view"))
         self.settings["room_corners"] = _corners(saved.get("room_corners"))
+        if isinstance(saved.get("subtitles"), bool):
+            self.settings["subtitles"] = saved["subtitles"]
 
     def _save(self) -> None:
         try:
@@ -183,7 +246,7 @@ class WatchMode:
             logger.warning(f"🎬 couldn't save the watch settings: {e!r}")
 
     def change(self, chattiness: str | None = None, corners=None, whole: bool = False, tv_camera: str | None = None,
-               room_corners=None, room_whole: bool = False, room_view=None) -> None:
+               room_corners=None, room_whole: bool = False, room_view=None, subtitles: bool | None = None) -> None:
         """The camera page changed a setting (corners reach LolaPC with its next picture; the
         room camera's are used from its next check)."""
         if chattiness in CHATTINESS:
@@ -200,6 +263,10 @@ class WatchMode:
             self.settings["room_corners"] = None
         elif room_corners is not None:
             self.settings["room_corners"] = _corners(room_corners)
+        if subtitles is not None:
+            self.settings["subtitles"] = bool(subtitles)
+            if self.on and self.source == "room":
+                ROOM_TV.subtitles(self)
         self._save()
 
     def camera(self) -> str:
@@ -218,8 +285,9 @@ class WatchMode:
         watching. Returns (ok, what to say)."""
         where = where if where in PLACES else self.settings["where"]
         title = title.strip()[:120] if title is not None else None
-        if self.on and title is not None:
+        if self.on and title is not None and title.casefold() != self.title.casefold():
             self.title = title
+            self._find_notes()
         source = self._source_for(where)
         if self.on and where == self.where and source == self.source:
             await self._changed()
@@ -270,8 +338,12 @@ class WatchMode:
                 self.title = title or ""
                 self.started = time.monotonic()
                 self.notes, self.pictures, self.remarks = [], 0, 0
-                self._told, self._shown_at = 0, -1.0
-                self._used = {"looks": 0, "input": 0, "output": 0}
+                self.lines, self.story, self.earlier = [], "", None
+                self._told, self._told_lines, self._shown_at, self._gave_notes = 0, 0, -1.0, False
+                self._lines_to_watcher, self._story_upto, self._noted_upto = 0, (0, 0), (0, 0)
+                self._film += 1
+                self._used = {"looks": 0, "story": 0, "input": 0, "output": 0}
+            self._find_notes()
             self.dark, self._paused_at = False, 0.0
             self._newest.clear()
             self._asked_at, self._wait_s = time.monotonic(), FIRST_REMARK_S
@@ -279,12 +351,20 @@ class WatchMode:
         logger.info(f"🎬 {'carrying on' if resume else 'watching'} "
                     + ("the TV (room camera)" if source == "room" else "the TV (webcam)" if where == "tv" else "his PC screen")
                     + (" (with a title)" if self.title else "") + f", {self.settings['chattiness']}"
-                    + (f", {clock(self._watched_s)} in, {len(self.notes)} notes kept" if resume else ""))
+                    + (f", {clock(self._watched_s)} in, {len(self.notes)} notes kept" if resume else "")
+                    + (", with her notes on it from before" if self.earlier else ""))
         await self._changed()
         if resume:
             return True, (f"Carrying on with {self._what()}, {clock(self._watched_s)} in. The notes from "
                           "before the break are kept.")
         return True, f"Watching {self._what()}. Pictures come every so often, with notes on what's been on screen."
+
+    def _find_notes(self) -> None:
+        """Her notes on this title from before (show_notes.py), if she has some."""
+        found = show_notes.find(self.title) if self.title else None
+        if (found or {}).get("id") != (self.earlier or {}).get("id"):
+            self._gave_notes = False
+        self.earlier = found
 
     def _resumes(self, title: str | None) -> bool:
         """Starting again soon after a stop carries on with that film, unless it's another one."""
@@ -314,8 +394,12 @@ class WatchMode:
             asyncio.create_task(PC_LINK.ask({"what": "watch", "on": False}, 5))
         u = self._used
         logger.info(f"🎬 stopped watching ({why}) after {clock(self._watched_s)}: "
-                    f"{self.pictures} pictures, {u['looks']} looked at (input {u['input']}, output {u['output']} "
+                    f"{self.pictures} pictures, {u['looks']} looked at, {len(self.lines)} subtitle line(s), "
+                    f"story so far written {u['story']} time(s) (input {u['input']}, output {u['output']} "
                     f"tokens), {self.remarks} remark(s)")
+        if (self.on_notes is not None and len(self.notes) >= MIN_NOTES_FOR_NOTES
+                and (len(self.notes), len(self.lines)) != self._noted_upto):
+            asyncio.create_task(self._write_notes())
         await self._changed()
 
     def _what(self) -> str:
@@ -413,10 +497,29 @@ class WatchMode:
             if note is not None and self.on:
                 self.notes.append(note)
                 self._maybe_remark(note)
+                self._maybe_story()
                 await self._changed()
             if self._pending is None:
                 return
             (at_s, jpeg), self._pending = self._pending, None
+
+    # ---------- subtitles (subtitles.py) ----------
+
+    def heard_line(self, at_s: float, text: str) -> bool:
+        """A subtitle read off the TV. False: not watching, or it's a line already had (read again)."""
+        if not self.on:
+            return False
+        key = text.casefold()
+        for line in self.lines[-4:]:
+            if difflib.SequenceMatcher(None, key, line.text.casefold()).ratio() >= SAME_LINE:
+                return False
+        self.lines.append(Line(at_s, text))
+        self._maybe_story()
+        return True
+
+    def reader_model(self) -> str:
+        """The model that reads the subtitles: the watcher's."""
+        return WATCHER_MODEL
 
     # ---------- the watcher (a cheap model) ----------
 
@@ -432,9 +535,19 @@ class WatchMode:
 
     async def _ask_watcher(self, at_s: float, jpeg: bytes) -> Note | None:
         head = f"Title: {self.title or 'not known'}. Watched so far: {clock(at_s)}."
+        if self.earlier and self.earlier.get("notes"):
+            head += ("\nFrom the times they watched it before (a viewer's own notes; for the names):\n"
+                     + self.earlier["notes"][:EARLIER_CHARS])
+        if self.story:
+            head += "\nThe story so far:\n" + self.story
         recent = self.notes[-NOTES_PER_LOOK:]
         if recent:
             head += "\nNotes so far, oldest first:\n" + "\n".join(f"{clock(n.at_s)} {n.seen}" for n in recent)
+        lines_upto = len(self.lines)
+        lines = self.lines[self._lines_to_watcher:lines_upto][-LINES_PER_LOOK:]
+        if lines:
+            head += ("\nSubtitles since the last picture, oldest first (read off the TV, so a word may be wrong):\n"
+                     + "\n".join(f'{clock(line.at_s)} "{line.text}"' for line in lines))
         request = {
             "model": WATCHER_MODEL, "max_tokens": 300, "system": WATCHER_PROMPT,
             "thinking": {"type": "disabled"},
@@ -460,6 +573,7 @@ class WatchMode:
         self._used["looks"] += 1
         self._used["input"] += usage.input_tokens or 0
         self._used["output"] += usage.output_tokens or 0
+        self._lines_to_watcher = max(self._lines_to_watcher, lines_upto)
         if self._used["looks"] % 20 == 0:
             logger.info(f"🎬 {self._used['looks']} pictures looked at: input {self._used['input']}, "
                         f"output {self._used['output']} tokens")
@@ -507,35 +621,133 @@ class WatchMode:
         logger.info(f"🎬 her turn to remark (moment {note.moment}): {result}")
         await self._changed()
 
+    # ---------- the story so far ----------
+
+    def _maybe_story(self) -> None:
+        if (len(self.notes) - self._story_upto[0] < STORY_EVERY
+                and len(self.lines) - self._story_upto[1] < STORY_LINES):
+            return
+        if self._storying is not None and not self._storying.done():
+            return
+        self._storying = asyncio.create_task(self._write_story())
+
+    def _items(self, notes_from: int, lines_from: int) -> list[str]:
+        """The notes and subtitle lines from these on, together, oldest first."""
+        items = [(n.at_s, 0, f"{clock(n.at_s)} [on screen] {n.seen}") for n in self.notes[notes_from:]]
+        items += [(line.at_s, 1, f'{clock(line.at_s)} "{line.text}"') for line in self.lines[lines_from:]]
+        return [text for _, _, text in sorted(items, key=lambda item: item[:2])]
+
+    async def _write_story(self) -> None:
+        film, upto = self._film, (len(self.notes), len(self.lines))
+        items = self._items(*self._story_upto)[-STORY_ITEMS:]
+        text = (f"Title: {self.title or 'not known'}.\nThe summary so far:\n{self.story or '(none yet: this is the start)'}"
+                "\n\nSince then, oldest first ([on screen] is a note on a picture; lines in quotes are subtitles):\n"
+                + "\n".join(items))
+        request = {"model": WATCHER_MODEL, "max_tokens": 800, "system": STORY_PROMPT,
+                   "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": text}]}
+        try:
+            message = await self._anthropic().messages.create(**request)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"🎬 the story so far failed: {e!r}")
+            return
+        self._used["story"] += 1
+        self._used["input"] += message.usage.input_tokens or 0
+        self._used["output"] += message.usage.output_tokens or 0
+        story = "".join(b.text for b in message.content if b.type == "text").strip()
+        if story and film == self._film:
+            self.story, self._story_upto = story[:STORY_CHARS], upto
+
+    # ---------- her notes on the show (show_notes.py) ----------
+
+    async def _write_notes(self) -> None:
+        """After a stop: she writes her notes on the show in her own conversation, never out loud."""
+        film, upto, earlier = self._film, (len(self.notes), len(self.lines)), self.earlier
+        film_name = f'"{self.title}"' if self.title else "a film or show"
+        request = NOTES_REQUEST.format(
+            what=film_name,
+            earlier=(" Your notes from before are below: rewrite them to take in today, and keep what still "
+                     "matters." if earlier and earlier.get("notes") else ""),
+            unsure="" if self.title else " (Espen may have said what it is; write unknown if you don't know)")
+        parts = [request]
+        if earlier and earlier.get("notes"):
+            parts.append(f"Your notes from before ({show_notes.date(earlier)}):\n{earlier['notes']}")
+        if self.story:
+            parts.append(f"The story so far, as the helper who watches with you has it:\n{self.story}")
+        new = self._items(self._told, self._told_lines)[-TURN_ITEMS:]
+        if new:
+            parts.append("Since you were last told, oldest first ([on screen] is a note on a picture; lines in "
+                         "quotes are the subtitles, read off the TV):\n" + "\n".join(new))
+        try:
+            reply = await self.on_notes("\n\n".join(parts))
+        except Exception as e:
+            logger.warning(f"🎬 her notes on the show failed: {e!r}")
+            return
+        if reply is None or film != self._film:
+            return
+        said_title, notes = _parse_notes(reply)
+        self._noted_upto = upto
+        if not notes:
+            logger.info("🎬 no notes on the show this time")
+            return
+        if not self.title and said_title:
+            self.title = said_title
+        now = memory.now()
+        title = self.title or f"Untitled, {now.day} {now:%b}"
+        self.earlier = show_notes.save(title, notes, (earlier or {}).get("id"))
+        self.told((upto[0], upto[1], self._shown_at, True))   # (she wrote them, with all of it in front of her)
+        await self._changed()
+
     # ---------- what her turns get while watching (claude_brain.py) ----------
 
-    def for_turn(self) -> tuple[str, list[bytes], tuple[int, float]]:
+    def for_turn(self) -> tuple[str, list[bytes], tuple]:
         """(a note on the film, its newest pictures, a mark for told()) for her next turn: the
-        notes and pictures she hasn't had yet. Nothing when not watching."""
+        notes, subtitles and pictures she hasn't had yet (and her notes on the show from before,
+        the first time). Nothing when not watching."""
         if not self.on:
-            return "", [], (self._told, self._shown_at)
-        new = self.notes[self._told:]
+            return "", [], (self._told, self._told_lines, self._shown_at, self._gave_notes)
+        items = self._items(self._told, self._told_lines)
+        skipped = max(0, len(items) - TURN_ITEMS)
+        items = items[skipped:]
         pictures = [(at, jpeg) for at, jpeg in self._newest if at > self._shown_at]
         text = f"(Watching {self._what()} with Espen, {clock(time.monotonic() - self.started)} in."
-        if new:
-            text += (" What's been on screen since you were last told, oldest first:" if self._told
-                     else " Notes on what's been on screen so far, one per picture, oldest first:")
-            text += "".join(f"\n{clock(n.at_s)} {n.seen}" for n in new)
+        give_notes = bool(self.earlier and self.earlier.get("notes")) and not self._gave_notes
+        if give_notes:
+            text += (f"\nYour own notes on it, from the last time you watched it ({show_notes.date(self.earlier)}):\n"
+                     f"{self.earlier['notes']}\n")
+        if skipped and self.story:
+            text += f"\nThe story so far, as the helper who watches with you has it:\n{self.story}\n"
+        if items:
+            if skipped:
+                text += " The latest of what's been on screen,"
+            elif self._told or self._told_lines:
+                text += " What's been on screen since you were last told,"
+            else:
+                text += " What's been on screen so far,"
+            text += " oldest first ([on screen] is a note on a picture"
+            if self._told_lines < len(self.lines):
+                text += "; lines in quotes are the subtitles, read off the TV, so a word may be wrong"
+            text += "):" + "".join(f"\n{item}" for item in items)
         if pictures:
             text += f"\nThe newest picture{'s' if len(pictures) > 1 else ''} from it, at " + \
                     ", ".join(clock(at) for at, _ in pictures) + ", are in front of you.)"
         else:
             text += ")"
-        mark = (len(self.notes), pictures[-1][0] if pictures else self._shown_at)
+        mark = (len(self.notes), len(self.lines), pictures[-1][0] if pictures else self._shown_at,
+                self._gave_notes or give_notes)
         return text, [jpeg for _, jpeg in pictures], mark
 
-    def told(self, mark: tuple[int, float]) -> None:
+    def told(self, mark: tuple) -> None:
         """Her turn with for_turn()'s note went through."""
-        self._told, self._shown_at = max(self._told, mark[0]), max(self._shown_at, mark[1])
+        notes, lines, shown_at, gave_notes = mark
+        self._told, self._told_lines = max(self._told, notes), max(self._told_lines, lines)
+        self._shown_at = max(self._shown_at, shown_at)
+        self._gave_notes = self._gave_notes or gave_notes
 
     def new_conversation(self) -> None:
-        """Her conversation started over: she gets all the notes again."""
-        self._told, self._shown_at = 0, -1.0
+        """Her conversation started over: she gets the notes again (and the story so far, when it's long)."""
+        self._told, self._told_lines, self._shown_at, self._gave_notes = 0, 0, -1.0, False
 
     def conversation_idle_s(self) -> float | None:
         """How long her conversation stays open between turns while watching, and early in a
@@ -555,6 +767,8 @@ class WatchMode:
             "room_view": self.settings["room_view"], "room_corners": self.settings["room_corners"],
             "seconds": int(time.monotonic() - self.started) if self.on else 0,
             "pictures": self.pictures, "remarks": self.remarks, "dark": self.dark,
+            "lines": len(self.lines), "subtitles": self.settings["subtitles"],
+            "reading": SUBTITLES.running, "her_notes": bool(self.earlier),
             "last_note": self.notes[-1].seen if self.notes else "",
             # stopped a while ago and can be carried on: how far in, and the title
             "paused": {"seconds": int(self._watched_s), "title": self.title} if paused else None,
@@ -562,6 +776,23 @@ class WatchMode:
 
     def newest_picture(self) -> bytes | None:
         return self._newest[-1][1] if self._newest else None
+
+
+def _parse_notes(reply: str) -> tuple[str, str]:
+    """Her notes on a show: (the title on their first line, if she wrote one; the notes).
+    ("", "") when she said there was nothing worth keeping."""
+    text = memory.take_memory_tags(reply)   # (a [remember: ...] in them is kept as a note of hers)
+    text = re.sub(r"\[[^\]\n]{0,300}\][ \t]*", "", text).strip()   # (and other [tags] go, as in her diary)
+    if not text or memory.NOTHING.match(text):
+        return "", ""
+    first, _, rest = text.partition("\n")
+    said = re.match(r"^[\s*_#]*title[\s*_]*:[\s*_]*(.+?)[\s*_]*$", first, re.I)
+    if not said:
+        return "", text
+    title = said.group(1).strip().strip("\"'").strip()
+    if title.casefold().rstrip(".") in ("unknown", "not known", "?", "none"):
+        title = ""
+    return title, rest.strip()
 
 
 def _view(value) -> list[float] | None:
