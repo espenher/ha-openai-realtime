@@ -355,8 +355,12 @@ class AvatarHub:
             raise web.HTTPBadRequest(text="Memory must be JSON.")
         if not isinstance(sent, dict):
             raise web.HTTPBadRequest(text="Memory must be a JSON object.")
-        logger.info("🧠 memory edited in the room editor")
-        return web.json_response(memory.update_from_editor(sent))
+        try:
+            now = memory.change_from_editor(sent)
+        except ValueError as e:
+            raise web.HTTPConflict(text=str(e))
+        logger.info(f"🧠 {'deleted' if sent.get('delete') else 'edited'} {'a note' if sent.get('kind') == 'notes' else 'a diary entry'} in the room editor")
+        return web.json_response(now)
 
     async def _get_chatlog(self, request: web.Request) -> web.Response:
         return web.json_response(memory.chatlog(), headers={"Cache-Control": "no-cache"})

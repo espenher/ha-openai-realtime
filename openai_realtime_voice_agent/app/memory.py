@@ -5,7 +5,8 @@ after a few minutes of quiet and the next one starts fresh. What carries over:
 
 - Notes. She writes them herself with [remember: ...] in a reply (and removes one
   with [forget: ...]); the tags are taken out before anything is spoken. Only she
-  adds notes: the room editor can edit or delete them, not add.
+  adds notes: the room editor can edit or delete them, not add. Past NOTES_KEPT,
+  the oldest move to archive/notes.jsonl (never deleted, but she no longer has them).
 - Diary. When a conversation ends, she's asked (in that same conversation, so with
   all of it in mind and in her own voice) for a one- or two-sentence diary entry,
   and for any notes worth keeping; she answers "nothing" to skip a conversation
@@ -14,23 +15,37 @@ after a few minutes of quiet and the next one starts fresh. What carries over:
   been since she last talked with Espen, with a rule to only bring the gap up
   when it's notable.
 - Chat log. Every turn, exactly as it was sent to her and as she answered, for
-  checking what speech-to-text made of something. Kept CHATLOG_DAYS days.
+  checking what speech-to-text made of something. chatlog.jsonl holds the last
+  CHATLOG_DAYS days (what the chat log page shows); older days move to one archive
+  file per month. Nothing in it is deleted.
 
 context() is what goes in front of the first message of each conversation,
 after her body note (avatar_body.avatar_instructions).
 
-Files on the media share, next to layout.json (back them up or delete them there):
-  memory.json     {"notes": [...], "diary": [...], "last_talked": "<time>"}
-  chatlog.jsonl   one line per turn
+Every night (nightly(), started by main.py) the chat log's old days go to the
+archive, and her memory files are copied, gzipped, into the add-on's own data
+folder. Home Assistant backs that folder up with the add-on, which the media share
+isn't unless Media is ticked in a backup.
+
+Files on the media share, next to layout.json:
+  memory.json                     {"notes": [...], "diary": [...], "last_talked": "<time>"}
+  chatlog.jsonl                   one line per turn, the last CHATLOG_DAYS days
+  archive/chatlog-YYYY-MM.jsonl   older turns, by month
+  archive/notes.jsonl             notes past NOTES_KEPT, one per line
+Copies for the backups: /data/memory-backup/<same names>.gz
 """
 
 from __future__ import annotations
 
+import asyncio
 import difflib
+import gzip
 import json
 import logging
 import os
 import re
+import shutil
+import threading
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -40,11 +55,15 @@ logger = logging.getLogger(__name__)
 MEMORY_DIR = Path(os.environ.get("AVATAR_MEMORY_DIR", "/media/avatar"))
 MEMORY_FILE = MEMORY_DIR / "memory.json"
 CHATLOG_FILE = MEMORY_DIR / "chatlog.jsonl"
+ARCHIVE_DIR = MEMORY_DIR / "archive"
+NOTES_ARCHIVE = ARCHIVE_DIR / "notes.jsonl"
+BACKUP_DIR = Path(os.environ.get("AVATAR_MEMORY_BACKUP", "/data/memory-backup"))
 
 NOTES_SHOWN = 60          # newest notes in her context
 DIARY_SHOWN = 15          # newest diary entries in her context (however far back they go)
-CHATLOG_DAYS = 30         # chat log kept this long
-NOTES_KEPT = 1000         # oldest notes beyond this are dropped from the file
+CHATLOG_DAYS = 30         # chat log turns this old move to the archive
+NOTES_KEPT = 1000         # oldest notes beyond this move to the archive
+NIGHTLY_AT = (3, 30)      # archive + backup copy (before Home Assistant's own backup, ~04:45)
 SAME_NOTE = 0.85          # this similar to a note she has → not saved again
 NOTE_CHARS = 300
 
@@ -162,8 +181,26 @@ def remember(text: str) -> bool:
     data = _load()
     if any(_similar(text, note.get("text", "")) >= SAME_NOTE for note in data["notes"]):
         return False
-    data["notes"] = (data["notes"] + [{"id": _new_id(), "text": text, "made": _stamp()}])[-NOTES_KEPT:]
+    notes = data["notes"] + [{"id": _new_id(), "text": text, "made": _stamp()}]
+    if len(notes) > NOTES_KEPT and _archive_notes(notes[:-NOTES_KEPT]):
+        notes = notes[-NOTES_KEPT:]
+    data["notes"] = notes
     _save(data)
+    return True
+
+
+def _archive_notes(old: list[dict]) -> bool:
+    """Her oldest notes, moved out of memory.json; False (they stay where they are) if
+    the archive couldn't be written."""
+    try:
+        ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
+        with NOTES_ARCHIVE.open("a", encoding="utf-8") as f:
+            for note in old:
+                f.write(json.dumps(dict(note, archived=_stamp()), ensure_ascii=False) + "\n")
+    except OSError as e:
+        logger.warning(f"🧠 couldn't archive old notes, so they stay: {e!r}")
+        return False
+    logger.info(f"🧠 {len(old)} old note(s) moved to the archive")
     return True
 
 
@@ -255,21 +292,34 @@ def for_editor() -> dict:
     return {"notes": data["notes"], "diary": data["diary"], "last_talked": data.get("last_talked")}
 
 
-def update_from_editor(sent: dict) -> dict:
-    """Edits and deletions from the editor. Only entries that already exist are kept
-    (nothing can be added there), with their text as edited."""
+def change_from_editor(sent: dict) -> dict:
+    """One change from the editor: {"kind": "notes" or "diary", "id": ..., "text": "new wording"}
+    or {"kind": ..., "id": ..., "delete": true}. Only that entry is touched, so an editor
+    that has been open a while can't undo what she has written since it was opened.
+    Returns her memory as it is now; ValueError (with words for the page) if it can't be done."""
+    kind, entry_id = sent.get("kind"), sent.get("id")
+    if kind not in ("notes", "diary") or not isinstance(entry_id, str):
+        raise ValueError("This editor page is out of date: reload it.")
     data = _load()
-    for key in ("notes", "diary"):
-        texts = {e.get("id"): " ".join(str(e.get("text", "")).split())
-                 for e in sent.get(key) or [] if isinstance(e, dict)}
-        data[key] = [dict(e, text=texts[e.get("id")]) for e in data[key] if texts.get(e.get("id"))]
+    entry = next((e for e in data[kind] if e.get("id") == entry_id), None)
+    if entry is None:
+        raise ValueError("That one isn't there any more.")
+    if sent.get("delete") is True:
+        data[kind].remove(entry)
+    else:
+        text = " ".join(str(sent.get("text", "")).split())
+        if not text:
+            raise ValueError("Empty: use ✕ to delete it.")
+        entry["text"] = text
     _save(data)
     return for_editor()
 
 
 # ---------- chat log ----------
 
-_pruned_on = None
+# The nightly archiving rewrites chatlog.jsonl in another thread; turns are appended
+# under the same lock so none can land in between and be lost.
+_chatlog_lock = threading.Lock()
 
 
 def log_turn(conversation: str | None, kind: str, heard: str, hidden: str, reply: str) -> None:
@@ -278,21 +328,18 @@ def log_turn(conversation: str | None, kind: str, heard: str, hidden: str, reply
     together, watch_mode.py), "diary" (the end-of-conversation request) or "overheard"
     (active mode heard him but didn't ask her; no reply).
     hidden: what was put in front of it, which Espen didn't say."""
-    global _pruned_on
     try:
         MEMORY_DIR.mkdir(parents=True, exist_ok=True)
-        if _pruned_on != now().date():
-            _pruned_on = now().date()
-            _prune_chatlog()
         line = {"at": _stamp(), "conversation": conversation, "kind": kind,
                 "heard": heard, "hidden": hidden, "reply": reply}
-        with CHATLOG_FILE.open("a", encoding="utf-8") as f:
+        with _chatlog_lock, CHATLOG_FILE.open("a", encoding="utf-8") as f:
             f.write(json.dumps(line, ensure_ascii=False) + "\n")
     except OSError as e:
         logger.warning(f"🧠 couldn't write the chat log: {e!r}")
 
 
 def chatlog() -> list[dict]:
+    """The last CHATLOG_DAYS days (older ones are in archive/chatlog-YYYY-MM.jsonl)."""
     try:
         lines = CHATLOG_FILE.read_text(encoding="utf-8").splitlines()
     except OSError:
@@ -306,11 +353,94 @@ def chatlog() -> list[dict]:
     return turns
 
 
-def _prune_chatlog() -> None:
+def _archive_old_chatlog() -> int:
+    """Move turns older than CHATLOG_DAYS from chatlog.jsonl to one archive file per
+    month. The archive is written first and chatlog.jsonl only rewritten after, so a
+    crash in between leaves a turn in both places, never in neither (and a line that's
+    already in its archive file isn't added again). Returns how many turns moved."""
     cutoff = now() - timedelta(days=CHATLOG_DAYS)
-    turns = chatlog()
-    kept = [t for t in turns if (moment := _parse(t.get("at"))) and moment >= cutoff]
-    if len(kept) < len(turns):
+    with _chatlog_lock:
+        try:
+            lines = CHATLOG_FILE.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return 0
+        kept, months = [], {}
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                moment = _parse(json.loads(line).get("at"))
+            except (ValueError, AttributeError):
+                moment = None
+            if moment and moment >= cutoff:
+                kept.append(line)
+            else:   # old, or not readable: archived as it is
+                months.setdefault(f"{moment:%Y-%m}" if moment else "undated", []).append(line)
+        if not months:
+            return 0
+        ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
+        for month, old in months.items():
+            path = ARCHIVE_DIR / f"chatlog-{month}.jsonl"
+            try:
+                there = set(path.read_text(encoding="utf-8").splitlines())
+            except OSError:
+                there = set()
+            with path.open("a", encoding="utf-8") as f:
+                f.writelines(line + "\n" for line in old if line not in there)
         tmp = CHATLOG_FILE.with_suffix(".jsonl.part")
-        tmp.write_text("".join(json.dumps(t, ensure_ascii=False) + "\n" for t in kept), encoding="utf-8")
+        tmp.write_text("".join(line + "\n" for line in kept), encoding="utf-8")
         tmp.replace(CHATLOG_FILE)
+    return sum(len(old) for old in months.values())
+
+
+# ---------- every night: archive and a copy for the backups ----------
+
+def _copy_for_backups() -> int:
+    """Gzipped copies of her memory files (the .json/.jsonl files on the media share,
+    and the archive) in the add-on's data folder, which Home Assistant's backups
+    include. Only files changed since their last copy are copied. Returns how many."""
+    sources = [*MEMORY_DIR.glob("*.json"), *MEMORY_DIR.glob("*.jsonl"),
+               *ARCHIVE_DIR.glob("*.jsonl")]
+    copied = 0
+    for src in sources:
+        dest = BACKUP_DIR / src.relative_to(MEMORY_DIR).with_name(src.name + ".gz")
+        try:
+            if dest.exists() and dest.stat().st_mtime >= src.stat().st_mtime:
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            part = dest.with_name(dest.name + ".part")
+            with src.open("rb") as f, gzip.open(part, "wb") as out:
+                shutil.copyfileobj(f, out)
+            part.replace(dest)
+            copied += 1
+        except OSError as e:
+            logger.warning(f"🧠 couldn't copy {src.name} for the backups: {e!r}")
+    return copied
+
+
+def housekeeping() -> None:
+    """Old chat log days to the archive, then the backup copies. Runs in a thread."""
+    moved = _archive_old_chatlog()
+    copied = _copy_for_backups()
+    logger.info(f"🧠 nightly: {moved} chat log turn(s) moved to the archive, "
+                f"{copied} memory file(s) copied for the backups")
+
+
+def _seconds_until(hour: int, minute: int) -> float:
+    at = now()
+    then = at.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if then <= at:
+        then += timedelta(days=1)
+    return (then - at).total_seconds()
+
+
+async def nightly() -> None:
+    """For as long as the add-on runs: housekeeping() a minute after it starts (so a
+    fresh copy exists right away), then every night at NIGHTLY_AT."""
+    await asyncio.sleep(60)
+    while True:
+        try:
+            await asyncio.to_thread(housekeeping)
+        except Exception:
+            logger.exception("🧠 nightly memory housekeeping failed")
+        await asyncio.sleep(_seconds_until(*NIGHTLY_AT))

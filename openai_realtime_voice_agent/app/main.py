@@ -22,6 +22,7 @@ from app.active_mode import ACTIVE
 from app.pc_link import PC_LINK
 from app.cameras import CAMERAS
 from app.door import DOOR
+from app import memory
 from app.eyes import EYES
 from app.work_status import WORK
 from app.transcribe import PROMPT as TRANSCRIPTION_PROMPT
@@ -913,6 +914,7 @@ class Application:
         _start_loop_watchdog()
 
         asyncio.create_task(ACTIVE.load())
+        asyncio.create_task(memory.nightly())   # her chat log archive + memory copy for backups
 
         # Avatar page (3D character that animates with the assistant). 0 = off.
         try:

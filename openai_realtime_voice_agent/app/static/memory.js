@@ -2,8 +2,10 @@
 //
 // Only she adds to them (with [remember: ...] in her replies, and a diary entry when a
 // conversation ends; see the add-on's memory.py). Here you can fix the wording of one
-// or delete it. Every change is saved right away (PUT /memory), separately from
-// "Save room". The link at the top opens the chat log: every turn as it was sent to her.
+// or delete it. Every change is saved right away, separately from "Save room": each
+// sends only that one change (PUT /memory with its id), so notes she wrote while the
+// editor was open are never undone by it. The link at the top opens the chat log:
+// every turn as it was sent to her.
 //
 // The page calls createMemoryEditor(container) once and load() each time the editor opens.
 
@@ -28,17 +30,21 @@ export function createMemoryEditor(container) {
     build();
   }
 
-  async function save() {
-    const status = container.querySelector('.memStatus');
-    status.textContent = 'Saving…';
+  // change: { kind: 'notes' or 'diary', id, text } or { kind, id, delete: true }.
+  // The answer is her memory as it is now; after a delete the lists are drawn again
+  // from it (after an edit they're left alone, so typing elsewhere isn't interrupted).
+  async function save(change, redraw = false) {
+    const say = text => { container.querySelector('.memStatus').textContent = text; };
+    say('Saving…');
     try {
       const r = await fetch('/memory', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
-                                         body: JSON.stringify({ notes: data.notes, diary: data.diary }) });
-      if (!r.ok) throw new Error(`${r.status} ${await r.text()}`);
-      // The lists on screen stay the ones edited here (the ✕ buttons hold on to them).
-      status.textContent = 'Saved.';
+                                         body: JSON.stringify(change) });
+      if (!r.ok) throw new Error(await r.text() || r.status);
+      data = await r.json();
+      if (redraw) build();
+      say('Saved.');
     } catch (e) {
-      status.textContent = `Not saved: ${e.message}`;
+      say(`Not saved: ${e.message}`);
     }
   }
 
@@ -48,33 +54,28 @@ export function createMemoryEditor(container) {
   };
 
   // One note or diary entry: its date, its text to edit, and ✕ to delete it.
-  function entry(list, item, stamp) {
+  function entry(kind, item, stamp) {
     const box = el('div', { className: 'act' });
     const text = el('textarea', { value: item.text, rows: Math.min(6, Math.ceil(item.text.length / 38) || 1) });
     text.onchange = () => {
       if (!text.value.trim()) return;   // emptying it doesn't delete it; ✕ does
-      item.text = text.value.trim();
-      save();
+      save({ kind, id: item.id, text: text.value.trim() });
     };
     const remove = el('button', { textContent: '✕', className: 'x danger', title: 'Delete' });
-    remove.onclick = () => {
-      list.splice(list.indexOf(item), 1);
-      save();
-      build();
-    };
+    remove.onclick = () => save({ kind, id: item.id, delete: true }, true);
     const date = el('span', { textContent: shortDate(stamp) });
     date.style.cssText = 'color: var(--muted); font-size: 12px; flex: 1';
     box.append(el('div', { className: 'row' }, date, remove), text);
     return box;
   }
 
-  function section(title, list, stampOf, limit) {
+  function section(title, kind, list, stampOf, limit) {
     const shown = list.slice(-limit).reverse();   // newest first
     const details = el('details', {}, el('summary', { textContent: `${title} (${list.length})` }));
     details.querySelector('summary').style.cssText = 'cursor: pointer; color: var(--muted); font-size: 12px';
     const items = el('div');
     items.style.cssText = 'display: flex; flex-direction: column; gap: 6px; margin-top: 6px';
-    for (const item of shown) items.append(entry(list, item, stampOf(item)));
+    for (const item of shown) items.append(entry(kind, item, stampOf(item)));
     if (!shown.length) items.append(el('p', { textContent: 'Nothing yet.' }));
     details.append(items);
     return details;
@@ -87,8 +88,8 @@ export function createMemoryEditor(container) {
     container.replaceChildren(
       el('div', { className: 'row' }, link),
       el('p', { textContent: last }),
-      section('Notes', data.notes, n => n.made, Infinity),
-      section('Diary', data.diary, d => d.at, DIARY_SHOWN),
+      section('Notes', 'notes', data.notes, n => n.made, Infinity),
+      section('Diary', 'diary', data.diary, d => d.at, DIARY_SHOWN),
       el('p', { className: 'memStatus' }),
     );
   }
