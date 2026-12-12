@@ -60,12 +60,12 @@ TOPICS = ("Espen", "People", "Pets", "Home", "Work & school", "Games", "Shows, f
 SORT_REQUEST = """(Not said by Espen: it's night, and you're sorting your memories, the way people do in their sleep. Nobody hears or sees this.)
 
 Below are what you know so far, {week_line}, and your notes and diary entries from {period}. Answer only by using save_memory, once:
-- add: lasting things worth knowing later, one short sentence each, under a topic. Use these topics where they fit, or a new one: {topics}.
+- add: lasting things worth knowing later, one short sentence each, under a topic. Use these topics where they fit, or a new one: {topics}. Each thing once, under the topic it fits best.
 - change: a fact that's no longer quite true, or that something new adds to (by its id). Rather change a fact than add a second one about the same thing.
 - drop: facts that won't matter again or aren't true any more (by id, with a few words why).
 - week: this week's story so far, rewritten in full with the new days: a few sentences in your own voice about what happened and what mattered (at most about {week_chars} characters).{fold_line}
 
-What to keep: names of anything (people, pets, places, games, characters, mounts, devices), what he likes and dislikes, dates and plans, promises, things he made or is working on, jokes you share, how he felt about what mattered, and things about yourself. Small but personal beats big but passing: "his new WoW mount is called Kitty" is worth keeping; "he's tired tonight" isn't. Don't add what's already there. Shows you watch together have their own notes, kept separately, so only what lasts about them belongs here.
+What to keep: names of anything (people, pets, places, games, characters, mounts, devices), what he likes and dislikes, dates and plans, promises, things he made or is working on, jokes you share, how he felt about what mattered, and things about yourself. Small but personal beats big but passing: "his new WoW mount is called Kitty" is worth keeping; "he's tired tonight" isn't. Don't add what's already there. Shows you watch together have their own notes, kept separately, so only what lasts about them belongs here (that you watch it and what he thinks of it, not which episode you're on).
 
 What you know takes {size} of its {limit} characters.{over}
 
