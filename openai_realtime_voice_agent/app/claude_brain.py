@@ -42,6 +42,10 @@ longer, and its cache lasts an hour. When they stop, she writes her notes on the
 (quiet_request: in her conversation, never said aloud), and the same tool reads them later
 (show_notes.py).
 
+Her long-term memory (long_memory.py): she can search all her older memories with
+think_back, and each night she sorts her notes into what she knows through ask_aside(), a
+request outside her conversations made as her (her prompt and model).
+
 With the room camera set up as her eyes (eyes.py), she has her eyes tool (look, zoom, turn,
 look around, saved views; the room webcam then leaves look_through_camera), and in active
 mode each of her turns comes with what's in front of her, or a line saying nothing has
@@ -72,7 +76,7 @@ from typing import Any, Awaitable, Callable
 
 import aiohttp
 
-from app import memory, show_notes
+from app import long_memory, memory, show_notes
 from app.cameras import CAMERA_NAMES, CAMERAS
 from app.eyes import EYES, TOOL as EYES_TOOL, TOOL_NAME as EYES_TOOL_NAME
 from app.eyes_drift import DriftTags
@@ -594,6 +598,11 @@ class ClaudeBrain(HAConversationAgent):
                 result["content"] = await self._eyes(arguments)
             elif block.name == WATCH_TOOL_NAME:
                 result["content"] = await self._watch(arguments)
+            elif block.name == long_memory.TOOL_NAME:
+                result["content"] = await asyncio.to_thread(
+                    long_memory.search, str(arguments.get("words") or ""),
+                    str(arguments.get("from") or ""), str(arguments.get("to") or ""))
+                logger.info("🧠✨ she thought back (searched her older memories)")
             elif tools.has(block.name):
                 self.acted = True
                 text, error = await tools.call(block.name, arguments)
@@ -641,8 +650,8 @@ class ClaudeBrain(HAConversationAgent):
     def _own_tools(self) -> list[dict]:
         """The tools the add-on does itself (not Home Assistant's)."""
         if EYES.configured:
-            return [PHONE_TOOL, EYES_TOOL, WATCH_TOOL]
-        return [CAMERA_TOOL, WATCH_TOOL]
+            return [PHONE_TOOL, EYES_TOOL, WATCH_TOOL, long_memory.TOOL]
+        return [CAMERA_TOOL, WATCH_TOOL, long_memory.TOOL]
 
     async def _watch(self, arguments: dict) -> str:
         if arguments.get("action") == "notes":
@@ -820,15 +829,75 @@ class ClaudeBrain(HAConversationAgent):
     # ----- Home Assistant -----
 
     async def _render(self, prompt: str) -> str:
-        """Her prompt is a template, as in her agent: Home Assistant renders it."""
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as http:
-            async with http.get(f"{HA_API}/config", headers=_headers()) as r:
-                ha_name = (await r.json()).get("location_name", "") if r.status == 200 else ""
-            body = {"template": prompt, "variables": {"ha_name": ha_name, "user_name": USER_NAME}}
-            async with http.post(f"{HA_API}/template", json=body, headers=_headers()) as r:
-                if r.status != 200:
-                    raise RuntimeError(f"Home Assistant couldn't render her prompt: HTTP {r.status}")
-                return await r.text()
+        return await render_prompt(prompt)
+
+
+async def render_prompt(prompt: str) -> str:
+    """Her prompt is a template, as in her agent: Home Assistant renders it."""
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as http:
+        async with http.get(f"{HA_API}/config", headers=_headers()) as r:
+            ha_name = (await r.json()).get("location_name", "") if r.status == 200 else ""
+        body = {"template": prompt, "variables": {"ha_name": ha_name, "user_name": USER_NAME}}
+        async with http.post(f"{HA_API}/template", json=body, headers=_headers()) as r:
+            if r.status != 200:
+                raise RuntimeError(f"Home Assistant couldn't render her prompt: HTTP {r.status}")
+            return await r.text()
+
+
+# ---------- a request outside her conversations, as her ----------
+
+_aside_brain: ClaudeBrain | None = None   # (its API client and what it knows of models)
+
+
+async def ask_aside(text: str, tool: dict, max_tokens: int = 16000, effort: str | None = None,
+                    timeout_s: float = 300) -> tuple[dict, dict]:
+    """One request outside her conversations, as her: her own prompt (rendered as her agent
+    would) and model, text as the only message, and one tool she answers with. Used for her
+    nightly memory sorting (long_memory.py), which runs whether or not this brain answers
+    her conversations, as long as it has its API key. effort: her thinking effort at least
+    this, where she thinks adaptively. Returns (what she put in the tool, token use);
+    raises if she declined or didn't use the tool. Her prompt is never logged."""
+    global _aside_brain
+    brain = _aside_brain = _aside_brain or ClaudeBrain()
+    settings = with_brain_options(await asyncio.to_thread(read_agent_settings, PERSONA.second_agent))
+    system = await render_prompt(settings.prompt or HA_DEFAULT_PROMPT)
+    args = await brain._model_args(settings)
+    args["max_tokens"] = max(int(args.get("max_tokens") or 0), max_tokens)
+    order = ["low", "medium", "high", "xhigh", "max"]
+    current = (args.get("output_config") or {}).get("effort")
+    if effort and (args.get("thinking") or {}).get("type") == "adaptive" and current in order \
+            and effort in order and order.index(current) < order.index(effort):
+        args["output_config"] = {**args["output_config"], "effort": effort}
+    block = {"type": "text", "text": system}
+    if "cache_control" in args:
+        block["cache_control"] = {"type": "ephemeral"}
+    request = {**args, "system": [block], "tools": [tool], "messages": [{"role": "user", "content": text}]}
+    client = brain._anthropic().with_options(timeout=timeout_s, max_retries=2)
+
+    async def call(req: dict):
+        async with client.messages.stream(**req) as stream:
+            return await stream.get_final_message()
+    try:
+        message = await call(request)
+    except Exception as e:
+        thinking = request.get("thinking") or {}
+        if getattr(e, "status_code", None) != 400 or "block_binding" not in thinking:
+            raise
+        request["thinking"] = {k: v for k, v in thinking.items() if k != "block_binding"}
+        request.pop("extra_headers", None)
+        message = await call(request)
+    usage = message.usage
+    used = {"input": usage.input_tokens or 0, "output": usage.output_tokens or 0,
+            "cache_read": getattr(usage, "cache_read_input_tokens", 0) or 0,
+            "cache_write": getattr(usage, "cache_creation_input_tokens", 0) or 0}
+    if message.stop_reason == "refusal":
+        raise RuntimeError("she declined this request")
+    if message.stop_reason == "max_tokens":
+        raise RuntimeError(f"her answer didn't fit in {request['max_tokens']} tokens")
+    for part in message.content:
+        if part.type == "tool_use" and part.name == tool["name"] and isinstance(part.input, dict):
+            return part.input, used
+    raise RuntimeError(f"she answered without using {tool['name']} (stopped: {message.stop_reason})")
 
 
 # ---------- which brain answers ----------

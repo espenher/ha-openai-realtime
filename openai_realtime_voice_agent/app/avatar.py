@@ -50,7 +50,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
-from app import memory, room_publish, work_memory
+from app import long_memory, memory, room_publish, work_memory
 from app.active_mode import ACTIVE
 from app.door import DOOR
 from app.mic_test import MIC_TEST
@@ -192,6 +192,9 @@ class AvatarHub:
         app.router.add_get("/memory", self._get_memory)
         app.router.add_put("/memory", self._put_memory)
         app.router.add_get("/chatlog", self._get_chatlog)
+        app.router.add_get("/memory/sort", self._get_sorting)
+        app.router.add_post("/memory/sort", self._start_sorting)
+        app.router.add_post("/memory/sort/try", self._try_sorting)
         app.router.add_get("/chat", self._chat_page)
         app.router.add_get("/look/{n}", self._look)
         app.router.add_get("/mictest", MIC_TEST.handle)
@@ -361,6 +364,36 @@ class AvatarHub:
             raise web.HTTPConflict(text=str(e))
         logger.info(f"🧠 {'deleted' if sent.get('delete') else 'edited'} {'a note' if sent.get('kind') == 'notes' else 'a diary entry'} in the room editor")
         return web.json_response(now)
+
+    # Her nightly sorting (long_memory.py), started by hand: "Sort now" in the editor, or
+    # {"from_start": true} for the first one, through everything. It runs on its own (it can
+    # take minutes); GET tells how it's going (counts only).
+    async def _get_sorting(self, request: web.Request) -> web.Response:
+        return web.json_response(dict(long_memory.STATUS), headers={"Cache-Control": "no-store"})
+
+    async def _start_sorting(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        from_start = isinstance(body, dict) and body.get("from_start") is True
+        if long_memory.STATUS.get("running"):
+            return web.json_response(dict(long_memory.STATUS, busy=True), status=409)
+        logger.info(f"🧠🌙 sorting started by hand{' (from her first note)' if from_start else ''}")
+        self._sorting_task = asyncio.create_task(   # (kept, so it isn't collected while it runs)
+            long_memory.sort("first" if from_start else "by hand", from_start=from_start))
+        await asyncio.sleep(0.2)   # (so the answer already says it's running)
+        return web.json_response(dict(long_memory.STATUS))
+
+    async def _try_sorting(self, request: web.Request) -> web.Response:
+        """A test sorting of made-up notes, nothing saved (long_memory.try_sort)."""
+        try:
+            body = await request.json()
+            return web.json_response(await long_memory.try_sort(body if isinstance(body, dict) else {}))
+        except ValueError as e:
+            raise web.HTTPBadRequest(text=str(e))
+        except Exception as e:
+            return web.json_response({"error": f"{type(e).__name__}: {e}"[:300]}, status=502)
 
     async def _get_chatlog(self, request: web.Request) -> web.Response:
         return web.json_response(memory.chatlog(), headers={"Cache-Control": "no-cache"})

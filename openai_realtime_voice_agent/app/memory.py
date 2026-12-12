@@ -20,10 +20,12 @@ after a few minutes of quiet and the next one starts fresh. What carries over:
   file per month. Nothing in it is deleted.
 
 context() is what goes in front of the first message of each conversation,
-after her body note (avatar_body.avatar_instructions).
+after her body note (avatar_body.avatar_instructions). Only her newest notes and diary
+entries are in it; what lasts from all of them is her long-term memory (long_memory.py):
+what she knows and their story, which she sorts her notes into each night.
 
-Every night (nightly(), started by main.py) the chat log's old days go to the
-archive, and her memory files are copied, gzipped, into the add-on's own data
+Every night (nightly(), started by main.py) she sorts her new notes and diary
+(long_memory.sort), the chat log's old days go to the archive, and her memory files are copied, gzipped, into the add-on's own data
 folder. Home Assistant backs that folder up with the add-on, which the media share
 isn't unless Media is ticked in a backup.
 
@@ -216,6 +218,9 @@ def forget(words: str) -> bool:
         return False
     data["notes"].remove(best)
     _save(data)
+    from app import long_memory   # (it uses this module)
+    if long_memory.forget(words):
+        logger.info("🧠 forgot a fact in her long-term memory too")
     return True
 
 
@@ -264,15 +269,18 @@ def context() -> str:
     last = _parse(data.get("last_talked"))
     if last:
         parts[0] += f"\nLast time you talked with Espen: {ago(last, at)}, {when(last)}.\n{GAP_RULE}"
+    from app import long_memory, show_notes   # (they use this module)
+    lasting = long_memory.context_part()
+    if lasting:
+        parts.append(lasting)
     notes = data["notes"][-NOTES_SHOWN:]
     if notes:
-        parts.append("# What you remember\n" + "\n".join(
+        parts.append("# Your newest notes\n" + "\n".join(
             f"- ({_short_date(note.get('made'))}) {note.get('text', '')}" for note in notes))
     recent = [d for d in data["diary"][-DIARY_SHOWN:] if _parse(d.get("at"))]
     if recent:
         parts.append("# Your diary, lately\n" + "\n".join(
             f"- {when(_parse(d['at']))}: {d.get('text', '')}" for d in recent))
-    from app import show_notes   # (it uses this module)
     shows = show_notes.context_line()
     if shows:
         parts.append(shows)
@@ -288,16 +296,22 @@ def _short_date(stamp: str | None) -> str:
 # ---------- the room editor ----------
 
 def for_editor() -> dict:
+    from app import long_memory   # (it uses this module)
     data = _load()
-    return {"notes": data["notes"], "diary": data["diary"], "last_talked": data.get("last_talked")}
+    return {"notes": data["notes"], "diary": data["diary"], "last_talked": data.get("last_talked"),
+            "long": long_memory.for_editor()}
 
 
 def change_from_editor(sent: dict) -> dict:
     """One change from the editor: {"kind": "notes" or "diary", "id": ..., "text": "new wording"}
-    or {"kind": ..., "id": ..., "delete": true}. Only that entry is touched, so an editor
+    or {"kind": ..., "id": ..., "delete": true} (kinds facts, weeks, months: long_memory's). Only that entry is touched, so an editor
     that has been open a while can't undo what she has written since it was opened.
     Returns her memory as it is now; ValueError (with words for the page) if it can't be done."""
     kind, entry_id = sent.get("kind"), sent.get("id")
+    if kind in ("facts", "weeks", "months"):   # her long-term memory
+        from app import long_memory
+        long_memory.change_from_editor(sent)
+        return for_editor()
     if kind not in ("notes", "diary") or not isinstance(entry_id, str):
         raise ValueError("This editor page is out of date: reload it.")
     data = _load()
@@ -436,11 +450,21 @@ def _seconds_until(hour: int, minute: int) -> float:
 
 async def nightly() -> None:
     """For as long as the add-on runs: housekeeping() a minute after it starts (so a
-    fresh copy exists right away), then every night at NIGHTLY_AT."""
+    fresh copy exists right away), then every night at NIGHTLY_AT: she sorts what's new
+    into her long-term memory (long_memory.sort, once she has started one), then
+    housekeeping(), so the copy has it."""
+    from app import long_memory   # (it uses this module)
     await asyncio.sleep(60)
+    night = False
     while True:
+        if night and long_memory.started():
+            try:
+                await long_memory.sort("nightly")
+            except Exception:
+                logger.exception("🧠🌙 nightly sorting failed")
         try:
             await asyncio.to_thread(housekeeping)
         except Exception:
             logger.exception("🧠 nightly memory housekeeping failed")
         await asyncio.sleep(_seconds_until(*NIGHTLY_AT))
+        night = True
