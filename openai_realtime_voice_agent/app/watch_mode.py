@@ -26,10 +26,19 @@ How it goes
   STORY_EVERY notes or STORY_LINES lines. It gets that with each picture, so it keeps the
   names straight, and she gets it when there's more that's new than a turn should carry
   (TURN_ITEMS), e.g. in a new conversation.
-- When watching stops (a break too), she writes her notes on the show in her own
-  conversation, never out loud (NOTES_REQUEST through on_notes; show_notes.py keeps them per
-  title). Starting the same title again gives them back to her with her first turn, and to
-  the watcher.
+- Episodes: when Espen says the next one starts, she marks it (her watch_together tool,
+  mark_episode; or the camera page's "Next episode"), and says which one it is when she knows.
+  Times in her recaps count from the episode's start.
+- Every episode gets her own recap (RECAP_REQUEST, through claude_brain.ask_aside: her prompt
+  and model, outside her conversation): when the next one starts, and when watching stops. It
+  is written from everything in it (every subtitle line and every note on the picture, with
+  their times), what they said meanwhile, and RECAP_PICTURES pictures from across it, which
+  she sees herself. show_notes.py keeps it, and what it was written from.
+- When watching stops (a break too), she then writes her notes on the show as a whole in her
+  own conversation, never out loud (NOTES_REQUEST through on_notes), with the recaps in front
+  of her. DIARY_AFTER_S later, unless they've carried on watching, she writes a diary entry
+  on it there too (WATCH_DIARY on_diary), which points to her recaps. Starting the same title
+  again gives her notes back to her with her first turn, and to the watcher.
 - While they watch, her conversation stays open (WATCH_IDLE_S), so she remembers the film
   so far and what she said. Its cache lasts an hour (claude_brain.py), which is cheaper for
   turns minutes apart.
@@ -58,8 +67,10 @@ import os
 import pathlib
 import re
 import time
+import uuid
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from typing import Awaitable, Callable
 
 from aiohttp import web
@@ -95,6 +106,18 @@ STORY_CHARS = 3000
 TURN_ITEMS = 150               # notes and lines a turn of hers carries at most (before them: the story so far)
 EARLIER_CHARS = 2000           # her notes from before, as the watcher gets them
 MIN_NOTES_FOR_NOTES = 3        # watched less than this many pictures: no notes on the show
+RECAP_PICTURES = 24            # pictures from across an episode that come with her recap request (~300 tokens each)
+KEPT_PICTURES = 600            # pictures kept for the recaps at most (the oldest go first; ~40 kB each)
+YOUNG_EPISODE_S = 180          # "next episode" this soon after one began: it's that one (the menu, the intro)
+MIN_RECAP_S = 180              # less of an episode than this, with fewer than MIN_RECAP_LINES lines: no recap
+MIN_RECAP_LINES = 12
+RECAP_ITEMS = 1500             # notes and lines a recap request carries at most
+EARLIER_RECAP_CHARS = 3000     # her recap of the episode before, with the request (for the names)
+SAID_TURNS = 40                # what they said while it played, with the request (the newest turns)
+SAID_CHARS = 300
+CHATLOG_TAIL = 3_000_000       # bytes of the chat log looked through for that
+RECAP_TIMEOUT_S = 300
+DIARY_AFTER_S = 600            # her diary entry on it this long after a stop, unless they carry on
 CHATTINESS = {                 # moment needed (0-3), and seconds since her last remark
     "quiet": (3, 900),
     "normal": (2, 360),
@@ -130,13 +153,55 @@ STORY_PROMPT = (
     "happened so far, and what's going on now. Only what the notes and subtitles show: never "
     "add what you may know about this film or show from elsewhere, so nothing is given away.")
 
-# Her notes on the show when watching stops: asked in her own conversation, never said aloud.
+# Her recap of one episode (or a film, or the part they watched): asked outside her
+# conversation (claude_brain.ask_aside), with everything from it and pictures she sees herself.
+RECAP_REQUEST = (
+    "(Not said by Espen, and never said aloud: this is for your memory. You watched {part} of {what} "
+    "with Espen, {when}. Below is everything from it, with times into it (minutes:seconds): the "
+    "subtitles, read off the screen, in quotes (a word may be wrong); short notes on the picture by "
+    "the helper who watches along, marked [on screen] (the helper can be wrong, especially about who "
+    "is who); what you and Espen said while it played, if anything; and {pictures} from across it, so "
+    "you can see it yourself. Trust the subtitles for names and what was said, and your own eyes over "
+    "the helper's notes.\n"
+    "Write your recap of it for yourself, so that weeks from now you can remember it and talk about "
+    "it with Espen:\n"
+    "- what happens, in order, with the time at the key moments;\n"
+    "- who's who: the characters in it, by name where the subtitles give one, and how they're "
+    "connected;\n"
+    "- how it ends, or where you stopped if you didn't see the end;\n"
+    "- in a line or two, what you made of it, and how Espen took it if you know.\n"
+    "Be thorough rather than short: up to about 700 words. Only what you saw in it: don't add what "
+    "you may know about it from elsewhere. If you can tell its episode number, give it. Answer only "
+    "by using save_recap.)")
+RECAP_TOOL = {
+    "name": "save_recap",
+    "description": "Save your recap of what you watched, for your memory.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "recap": {"type": "string", "description": "Your recap, as asked."},
+            "episode": {"type": "integer", "description": "Its episode number, if you can tell. Leave it out if not."},
+        },
+        "required": ["recap"],
+    },
+}
+
+# Her notes on the show as a whole when watching stops: asked in her own conversation, never said aloud.
 NOTES_REQUEST = (
     "(Not said by the user, and not said aloud: you've stopped watching {what} with Espen, for "
-    "now. Write your notes on it for yourself, so you can pick it up next time, even weeks from "
-    "now: what has happened so far (by episode, if you know them), who's who, where you "
-    "stopped, and what you think of it so far.{earlier} Under 300 words. Start with a line "
-    "\"Title: \" and its title{unsure}. If there's nothing worth keeping, reply only: nothing.)")
+    "now.{recaps} Now write your notes on it as a whole, for yourself, so you can pick it up next "
+    "time, even weeks from now: who's who, the story so far in short, where you stopped (which "
+    "episode, and how far into it), and what you and Espen think of it.{earlier} Up to 400 words. "
+    "Start with a line \"Title: \" and its title{unsure}. If there's nothing worth keeping, reply "
+    "only: nothing.)")
+
+# Her diary entry on watching, in her own conversation, never said aloud.
+WATCH_DIARY_REQUEST = (
+    "(Not said by Espen, and never said aloud: you watched {what} with Espen, {span}{watched}. "
+    "Write a diary entry about it for yourself: a few sentences in your own voice, on what you "
+    "watched, the gist of what happened in it, and how it was watching it with him. Your full "
+    "recaps are saved with your notes on it, and you can read them any time (watch_together, "
+    "notes). If it isn't worth a diary entry, answer only: nothing. Don't use any tools.)")
 NOTE_SCHEMA = {
     "type": "object",
     "properties": {"seen": {"type": "string"}, "moment": {"type": "integer"}, "why": {"type": "string"}},
@@ -166,6 +231,18 @@ class Note:
 class Line:
     at_s: float     # seconds into watching
     text: str       # a subtitle, as read off the TV
+
+
+@dataclass
+class Episode:
+    start_s: float                     # seconds into watching when it began
+    number: int | None = None          # its episode number, when she knows it
+    end_s: float | None = None         # when the next one began (None: still on)
+    began: datetime | None = None      # the time of day it began...
+    ended: datetime | None = None      # ...and it ended or they stopped (for what they said meanwhile)
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])   # (show_notes.py's, once it's saved)
+    recapped: tuple = (0, 0, 0)        # its notes, lines and pictures when its recap was last written
+    recap: str = ""                    # that recap (for her notes on the show)
 
 
 def clock(seconds: float) -> str:
@@ -211,12 +288,21 @@ class WatchMode:
         self._looking: asyncio.Task | None = None
         self._minder: asyncio.Task | None = None
         self._used = {"looks": 0, "story": 0, "input": 0, "output": 0}
+        self.episodes: list[Episode] = []   # this film's episodes so far (one for a film)
+        self._kept: list[tuple[float, bytes]] = []   # pictures for the recaps (seconds into watching, JPEG)
+        self._recapping: dict[str, asyncio.Task] = {}   # recaps being written, by episode id
+        self._stops = 0             # counts stops (her diary entry waits to see if they carry on)
+        self._diary_from = 0        # the first episode not in a diary entry yet
         self._client = None
         self._structured = True     # the watcher answers in checked JSON (output_config.format)
         # Set by websocket_handler: give her a turn to remark → "ok…", "quiet", "busy"…
         self.on_remark: Callable[[str], Awaitable[str]] | None = None
         # Set by websocket_handler: ask her for her notes on the show (not said aloud) → her reply, or None.
         self.on_notes: Callable[[str], Awaitable[str | None]] | None = None
+        # Set by websocket_handler: ask her for a diary entry on watching (not said aloud) → her reply, or None.
+        self.on_diary: Callable[[str], Awaitable[str | None]] | None = None
+        # Her recap requests (tests set a stand-in): claude_brain.ask_aside(content, tool, ...).
+        self.aside: Callable[..., Awaitable[tuple[dict, dict]]] | None = None
         # Set by cameras.py: tell the camera page something changed.
         self.on_change: Callable[[], Awaitable[None]] | None = None
 
@@ -280,9 +366,11 @@ class WatchMode:
 
     # ---------- starting and stopping ----------
 
-    async def start(self, where: str | None = None, title: str | None = None) -> tuple[bool, str]:
+    async def start(self, where: str | None = None, title: str | None = None,
+                    episode: int | None = None) -> tuple[bool, str]:
         """Start watching (or carry on after a break), or change the title or place while
-        watching. Returns (ok, what to say)."""
+        watching. episode: which episode it is (carrying on with another one: it starts now).
+        Returns (ok, what to say)."""
         where = where if where in PLACES else self.settings["where"]
         title = title.strip()[:120] if title is not None else None
         if self.on and title is not None and title.casefold() != self.title.casefold():
@@ -290,8 +378,11 @@ class WatchMode:
             self._find_notes()
         source = self._source_for(where)
         if self.on and where == self.where and source == self.source:
+            said = f"Watching {self._what()}."
+            if episode is not None and self.episodes and episode != self.episodes[-1].number:
+                said += " " + await self.mark_episode(episode, starts_now=True)
             await self._changed()
-            return True, f"Watching {self._what()}."
+            return True, said
         from app.claude_brain import DIRECT   # (here: claude_brain imports this module)
         if not await DIRECT.wanted():
             return False, "Watching needs her direct brain (input_boolean.lola_direct_brain), and it's off."
@@ -330,10 +421,15 @@ class WatchMode:
         self.settings["where"] = where
         self._save()
         self._heard_pc = time.monotonic()
+        said = ""
         if starting:
             if resume:   # after a break: same notes and counts, the clock goes on from where it stopped
                 self.title = title or self.title
                 self.started = time.monotonic() - self._watched_s
+                if not self.episodes:
+                    self.episodes = [Episode(0.0, episode, began=memory.now())]
+                elif self.episodes[-1].ended is not None:
+                    self.episodes[-1].ended = None   # (it goes on)
             else:
                 self.title = title or ""
                 self.started = time.monotonic()
@@ -343,21 +439,68 @@ class WatchMode:
                 self._lines_to_watcher, self._story_upto, self._noted_upto = 0, (0, 0), (0, 0)
                 self._film += 1
                 self._used = {"looks": 0, "story": 0, "input": 0, "output": 0}
+                self.episodes = [Episode(0.0, episode if episode and episode > 0 else None, began=memory.now())]
+                self._kept, self._diary_from = [], 0
             self._find_notes()
             self.dark, self._paused_at = False, 0.0
             self._newest.clear()
             self._asked_at, self._wait_s = time.monotonic(), FIRST_REMARK_S
             self._minder = asyncio.create_task(self._mind())
+            if resume and episode is not None and episode != self.episodes[-1].number:
+                said = " " + await self.mark_episode(episode, starts_now=True)
         logger.info(f"🎬 {'carrying on' if resume else 'watching'} "
                     + ("the TV (room camera)" if source == "room" else "the TV (webcam)" if where == "tv" else "his PC screen")
                     + (" (with a title)" if self.title else "") + f", {self.settings['chattiness']}"
                     + (f", {clock(self._watched_s)} in, {len(self.notes)} notes kept" if resume else "")
+                    + (f", episode {self.episodes[-1].number}" if self.episodes and self.episodes[-1].number else "")
                     + (", with her notes on it from before" if self.earlier else ""))
         await self._changed()
         if resume:
             return True, (f"Carrying on with {self._what()}, {clock(self._watched_s)} in. The notes from "
-                          "before the break are kept.")
-        return True, f"Watching {self._what()}. Pictures come every so often, with notes on what's been on screen."
+                          "before the break are kept." + said)
+        return True, (f"Watching {self._what()}. Pictures come every so often, with notes on what's been on "
+                      "screen. When Espen says the next episode starts, mark it (watch_together, episode).")
+
+    # ---------- episodes ----------
+
+    def _now_s(self) -> float:
+        """Seconds into watching (where it stopped, when it's stopped)."""
+        return time.monotonic() - self.started if self.on else self._watched_s
+
+    def _name(self, episode: Episode) -> str:
+        if episode.number is not None:
+            return f"episode {episode.number}"
+        if len(self.episodes) == 1:
+            return "what you're watching" if self.on else "what you watched"
+        return f"part {self.episodes.index(episode) + 1}" if episode in self.episodes else "that part"
+
+    async def mark_episode(self, number: int | None = None, starts_now: bool = True) -> str:
+        """Espen says the next episode starts (starts_now), or which episode this is. The one
+        that ended gets her recap (in the background, while they watch on). Returns what to say."""
+        if not self.episodes:
+            return "You're not watching anything."
+        if number is not None and not 0 < number < 100000:
+            number = None
+        current = self.episodes[-1]
+        if starts_now and not self.on:
+            return ("You're not watching right now. To carry on with the next episode, start again "
+                    "with its number.")
+        at = self._now_s()
+        if not starts_now or at - current.start_s < YOUNG_EPISODE_S:
+            if number is not None:
+                current.number = number
+            logger.info(f"🎬 this is {self._name(current)}")
+            await self._changed()
+            return f"Noted: this is {self._name(current)}."
+        current.end_s, current.ended = at, memory.now()
+        self._recap_later(current)
+        follows = number if number is not None else current.number + 1 if current.number is not None else None
+        new = Episode(at, follows, began=memory.now())
+        self.episodes.append(new)
+        logger.info(f"🎬 {self._name(new)} starts, {clock(at)} in ({len(self.episodes)} so far)")
+        await self._changed()
+        return (f"Noted: {self._name(new)} starts now. Your recap of {self._name(current)} is being written "
+                "quietly, and kept with your notes on it.")
 
     def _find_notes(self) -> None:
         """Her notes on this title from before (show_notes.py), if she has some."""
@@ -396,11 +539,28 @@ class WatchMode:
         logger.info(f"🎬 stopped watching ({why}) after {clock(self._watched_s)}: "
                     f"{self.pictures} pictures, {u['looks']} looked at, {len(self.lines)} subtitle line(s), "
                     f"story so far written {u['story']} time(s) (input {u['input']}, output {u['output']} "
-                    f"tokens), {self.remarks} remark(s)")
-        if (self.on_notes is not None and len(self.notes) >= MIN_NOTES_FOR_NOTES
-                and (len(self.notes), len(self.lines)) != self._noted_upto):
-            asyncio.create_task(self._write_notes())
+                    f"tokens), {self.remarks} remark(s), {len(self.episodes)} episode(s)")
+        self._stops += 1
+        if self.episodes:
+            self.episodes[-1].ended = memory.now()
+            self._recap_later(self.episodes[-1])
+        asyncio.create_task(self._after_stop(self._film, self._stops))
         await self._changed()
+
+    async def _after_stop(self, film: int, stops: int) -> None:
+        """After a stop: once the recaps are written, her notes on the show as a whole; a while
+        later, unless they've carried on, her diary entry on it."""
+        title, episodes, first = self.title, self.episodes, self._diary_from
+        for task in list(self._recapping.values()):
+            await asyncio.gather(task, return_exceptions=True)
+        if (film == self._film and stops == self._stops and self.on_notes is not None
+                and len(self.notes) >= MIN_NOTES_FOR_NOTES
+                and (len(self.notes), len(self.lines)) != self._noted_upto):
+            await self._write_notes()
+        await asyncio.sleep(DIARY_AFTER_S)
+        if film == self._film and (stops != self._stops or self.on):
+            return   # (they carried on: the next stop writes it)
+        await self._write_diary(self.title if film == self._film else title, episodes, first, film)
 
     def _what(self) -> str:
         film = f'"{self.title}"' if self.title else "a film"
@@ -478,6 +638,9 @@ class WatchMode:
     async def _picture(self, jpeg: bytes) -> None:
         at_s = time.monotonic() - self.started
         self._newest.append((at_s, jpeg))
+        self._kept.append((at_s, jpeg))
+        if len(self._kept) > KEPT_PICTURES:
+            del self._kept[:len(self._kept) - KEPT_PICTURES]
         self.pictures += 1
         if self._looking is not None and not self._looking.done():
             self._pending = (at_s, jpeg)   # the watcher is busy: it takes the newest next
@@ -659,26 +822,181 @@ class WatchMode:
         if story and film == self._film:
             self.story, self._story_upto = story[:STORY_CHARS], upto
 
-    # ---------- her notes on the show (show_notes.py) ----------
+    # ---------- her recap of each episode (show_notes.py) ----------
+
+    def _snapshot(self, ep: Episode):
+        """An episode's notes, lines and pictures so far, and where it ends (seconds into watching)."""
+        end = ep.end_s if ep.end_s is not None else self._now_s() + 1
+        notes = [n for n in self.notes if ep.start_s <= n.at_s < end]
+        lines = [line for line in self.lines if ep.start_s <= line.at_s < end]
+        pictures = [(at, jpeg) for at, jpeg in self._kept if ep.start_s <= at < end]
+        return notes, lines, pictures, end
+
+    def _recap_later(self, ep: Episode) -> None:
+        """Her recap of this episode, in the background (after one already being written for it)."""
+        notes, lines, pictures, end = self._snapshot(ep)
+        if (len(notes), len(lines), len(pictures)) == ep.recapped:
+            return
+        if end - ep.start_s < MIN_RECAP_S and len(lines) < MIN_RECAP_LINES:
+            logger.info(f"🎬 too little of {self._name(ep)} for a recap ({clock(end - ep.start_s)}, "
+                        f"{len(lines)} line(s))")
+            return
+        index = self.episodes.index(ep) if ep in self.episodes else 0
+        job = {"film": self._film, "title": self.title, "show": (self.earlier or {}).get("id"),
+               "notes_before": (self.earlier or {}).get("notes") or "", "what": self._what(),
+               "name": self._name(ep), "previous": self.episodes[index - 1] if index else None,
+               "earlier_same": self._earlier_recap(ep)}
+        before = self._recapping.get(id(ep))
+        self._recapping[id(ep)] = asyncio.create_task(self._recap(ep, before, notes, lines, pictures, end, job))
+
+    def _earlier_recap(self, ep: Episode) -> dict | None:
+        """Her recap of this same episode from another day (they stopped halfway, say), if she has one."""
+        if ep.number is None or not self.earlier:
+            return None
+        return next((e for e in self.earlier.get("episodes") or []
+                     if e.get("number") == ep.number and e.get("recap") and e.get("id") != ep.id), None)
+
+    async def _recap(self, ep: Episode, before: asyncio.Task | None, notes, lines, pictures, end, job) -> None:
+        if before is not None:
+            await asyncio.gather(before, return_exceptions=True)
+        try:
+            await self._write_recap(ep, notes, lines, pictures, end, job)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"🎬 her recap of {job['name']} failed: {e!r}")
+        finally:
+            if self._recapping.get(id(ep)) is asyncio.current_task():
+                del self._recapping[id(ep)]
+            self._prune()
+
+    async def _write_recap(self, ep: Episode, notes, lines, pictures, end, job) -> None:
+        chosen = _spread(pictures, RECAP_PICTURES)
+        content = self._recap_content(ep, notes, lines, chosen, job)
+        ask = self.aside
+        if ask is None:
+            from app.claude_brain import ask_aside as ask   # (claude_brain imports this module)
+        answer, used = await ask(content, RECAP_TOOL, max_tokens=12000, timeout_s=RECAP_TIMEOUT_S)
+        recap = re.sub(r"\[[^\]\n]{0,300}\][ \t]*", "", memory.take_memory_tags(str(answer.get("recap") or ""))).strip()
+        if not recap or memory.NOTHING.match(recap):
+            logger.info(f"🎬 no recap of {job['name']}: she found nothing to keep")
+            return
+        number = answer.get("episode")
+        if ep.number is None and isinstance(number, int) and not isinstance(number, bool) and 0 < number < 100000:
+            ep.number = number
+        now = memory.now()
+        title = job["title"] or (self.title if job["film"] == self._film else "") or f"Untitled, {now.day} {now:%b}"
+        minutes = round((end - ep.start_s) / 60)
+        material = {"lines": [[round(line.at_s - ep.start_s), line.text] for line in lines],
+                    "notes": [[round(n.at_s - ep.start_s), n.seen] for n in notes]}
+        show, saved = show_notes.save_episode(title, job["show"], ep.id, ep.number, recap, minutes, material,
+                                              merge=job["earlier_same"] is not None)
+        ep.id, ep.recap, ep.recapped = saved["id"], recap, (len(notes), len(lines), len(pictures))
+        if job["film"] == self._film and self.earlier is None:
+            self.earlier = show   # (the show is known now: the next recaps and her notes go with it)
+        logger.info(f"🎬 her recap of {self._name(ep)} written from {len(chosen)} picture(s), {len(lines)} "
+                    f"line(s) and {len(notes)} note(s) on the picture ({minutes} min): input {used.get('input', 0)} "
+                    f"(+{used.get('cache_read', 0)} cached, +{used.get('cache_write', 0)} written), "
+                    f"output {used.get('output', 0)} tokens")
+        await self._changed()
+
+    def _recap_content(self, ep: Episode, notes, lines, pictures, job) -> list[dict]:
+        """Her recap request: the ask, what she wrote before, what they said, everything from the
+        episode with times into it, then its pictures."""
+        began = ep.began or memory.now()
+        parts = [RECAP_REQUEST.format(
+            part=f"episode {ep.number}" if ep.number is not None else "the part below",
+            what=job["what"], when=memory.when(began),
+            pictures=f"{len(pictures)} picture{'s' if len(pictures) != 1 else ''}" if pictures else "no pictures")]
+        if job["notes_before"]:
+            parts.append("Your notes on it from before (for the names):\n" + _clip(job["notes_before"], EARLIER_CHARS))
+        previous = job["previous"]
+        if previous is not None and previous.recap:
+            parts.append(f"Your recap of {self._name(previous)}, the one before:\n"
+                         + _clip(previous.recap, EARLIER_RECAP_CHARS))
+        same = job["earlier_same"]
+        if same:
+            parts.append(f"You'd seen part of it before ({memory._short_date(same.get('watched'))}), and recapped that "
+                         "part then. Take it in, so this recap covers all of it:\n" + same["recap"])
+        said = self._said(ep.began, ep.ended or memory.now())
+        if said:
+            parts.append("What you and Espen said while it played, oldest first:\n" + "\n".join(said))
+        items = _episode_items(notes, lines, ep.start_s)
+        if len(items) > RECAP_ITEMS:
+            items = _spread(items, RECAP_ITEMS)
+        parts.append("Everything from it, oldest first ([on screen] is the helper's note on a picture; lines in "
+                     "quotes are the subtitles):\n" + ("\n".join(items) if items else "(nothing was noted)"))
+        content = [{"type": "text", "text": "\n\n".join(parts)}]
+        for at, jpeg in pictures:
+            content.append({"type": "text", "text": f"Picture at {clock(at - ep.start_s)}:"})
+            content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                        "data": base64.b64encode(jpeg).decode("ascii")}})
+        content.append({"type": "text", "text": "That's all of it. Answer by using save_recap."})
+        return content
+
+    def _said(self, began: datetime | None, ended: datetime) -> list[str]:
+        """What Espen and she said between these times (the chat log), oldest first."""
+        if began is None:
+            return []
+        try:
+            with memory.CHATLOG_FILE.open("rb") as f:
+                f.seek(0, 2)
+                f.seek(max(0, f.tell() - CHATLOG_TAIL))
+                raw = f.read()
+        except OSError:
+            return []
+        lo, hi, said = began - timedelta(minutes=1), ended + timedelta(minutes=1), []
+        for row in raw.decode("utf-8", "ignore").splitlines():
+            try:
+                turn = json.loads(row)
+            except ValueError:
+                continue
+            if not isinstance(turn, dict) or turn.get("kind") not in ("speech", "watch"):
+                continue
+            at = memory._parse(turn.get("at"))
+            if at is None or not lo <= at <= hi:
+                continue
+            heard = " ".join(memory.ANY_TAG.sub("", str(turn.get("heard") or "")).split())
+            reply = " ".join(memory.ANY_TAG.sub("", str(turn.get("reply") or "")).split())
+            if heard:
+                said.append(f"Espen: {_clip(heard, SAID_CHARS)}")
+            if reply:
+                said.append(f"You: {_clip(reply, SAID_CHARS)}")
+        return said[-SAID_TURNS:]
+
+    def _prune(self) -> None:
+        """Pictures only an episode with its recap written needed go."""
+        waiting = [e.start_s for e in self.episodes if e.end_s is None or not e.recap or id(e) in self._recapping]
+        keep_from = min(waiting, default=None)
+        self._kept = [p for p in self._kept if keep_from is not None and p[0] >= keep_from]
+
+    # ---------- her notes on the show as a whole, and her diary entry on it ----------
 
     async def _write_notes(self) -> None:
         """After a stop: she writes her notes on the show in her own conversation, never out loud."""
         film, upto, earlier = self._film, (len(self.notes), len(self.lines)), self.earlier
         film_name = f'"{self.title}"' if self.title else "a film or show"
+        recapped = [e for e in self.episodes if e.recap]
         request = NOTES_REQUEST.format(
             what=film_name,
+            recaps=" Your recap of each episode is saved already; they're below." if recapped else "",
             earlier=(" Your notes from before are below: rewrite them to take in today, and keep what still "
                      "matters." if earlier and earlier.get("notes") else ""),
             unsure="" if self.title else " (Espen may have said what it is; write unknown if you don't know)")
         parts = [request]
         if earlier and earlier.get("notes"):
             parts.append(f"Your notes from before ({show_notes.date(earlier)}):\n{earlier['notes']}")
-        if self.story:
-            parts.append(f"The story so far, as the helper who watches with you has it:\n{self.story}")
-        new = self._items(self._told, self._told_lines)[-TURN_ITEMS:]
-        if new:
-            parts.append("Since you were last told, oldest first ([on screen] is a note on a picture; lines in "
-                         "quotes are the subtitles, read off the TV):\n" + "\n".join(new))
+        if recapped:
+            each = max(1500, 12000 // len(recapped))
+            parts.append("Your recaps of what you watched this time:\n\n" + "\n\n".join(
+                f"{self._name(e).capitalize()}:\n{_clip(e.recap, each)}" for e in recapped))
+        else:   # (no recap came: what the helper noted)
+            if self.story:
+                parts.append(f"The story so far, as the helper who watches with you has it:\n{self.story}")
+            new = self._items(self._told, self._told_lines)[-TURN_ITEMS:]
+            if new:
+                parts.append("Since you were last told, oldest first ([on screen] is a note on a picture; lines in "
+                             "quotes are the subtitles, read off the TV):\n" + "\n".join(new))
         try:
             reply = await self.on_notes("\n\n".join(parts))
         except Exception as e:
@@ -695,9 +1013,39 @@ class WatchMode:
             self.title = said_title
         now = memory.now()
         title = self.title or f"Untitled, {now.day} {now:%b}"
-        self.earlier = show_notes.save(title, notes, (earlier or {}).get("id"))
+        self.earlier = show_notes.save(title, notes, (self.earlier or {}).get("id"))
         self.told((upto[0], upto[1], self._shown_at, True))   # (she wrote them, with all of it in front of her)
         await self._changed()
+
+    async def _write_diary(self, title: str, episodes: list[Episode], first: int, film: int) -> None:
+        """Her diary entry on what they watched since the last one (in her conversation, never aloud)."""
+        watched = episodes[first:]
+        if self.on_diary is None or not watched:
+            return
+        began, ended = watched[0].began or memory.now(), watched[-1].ended or memory.now()
+        which = _which(watched)
+        film_name = f'"{title}"' if title else "a film or show"
+        request = WATCH_DIARY_REQUEST.format(what=film_name, span=f"{memory.when(began)}, {began:%H:%M}–{ended:%H:%M}",
+                                             watched=f" ({which})" if which else "")
+        try:
+            reply = await self.on_diary(request)
+        except Exception as e:
+            logger.warning(f"🎬 her diary entry on watching failed: {e!r}")
+            return
+        if reply is None:
+            return
+        if film == self._film:
+            self._diary_from = len(episodes)
+        entry = " ".join(memory.ANY_TAG.sub("", memory.take_memory_tags(reply)).split())
+        if not entry or memory.NOTHING.match(entry):
+            logger.info("🎬 no diary entry on watching")
+            return
+        recapped = [e for e in watched if e.recap]
+        if recapped:
+            what = _which(recapped)
+            entry += (f" (My recap{'s' if len(recapped) > 1 else ''}{' of ' + what if what else ''} "
+                      f"{'are' if len(recapped) > 1 else 'is'} kept with my notes on {title or 'it'}.)")
+        memory.add_diary(entry)
 
     # ---------- what her turns get while watching (claude_brain.py) ----------
 
@@ -711,7 +1059,12 @@ class WatchMode:
         skipped = max(0, len(items) - TURN_ITEMS)
         items = items[skipped:]
         pictures = [(at, jpeg) for at, jpeg in self._newest if at > self._shown_at]
-        text = f"(Watching {self._what()} with Espen, {clock(time.monotonic() - self.started)} in."
+        now_s = time.monotonic() - self.started
+        where_in = f"{clock(now_s)} in"
+        current = self.episodes[-1] if self.episodes else None
+        if current is not None and (current.number is not None or len(self.episodes) > 1):
+            where_in = f"{self._name(current)}, {clock(now_s - current.start_s)} into it"
+        text = f"(Watching {self._what()} with Espen, {where_in}."
         give_notes = bool(self.earlier and self.earlier.get("notes")) and not self._gave_notes
         if give_notes:
             text += (f"\nYour own notes on it, from the last time you watched it ({show_notes.date(self.earlier)}):\n"
@@ -769,6 +1122,10 @@ class WatchMode:
             "pictures": self.pictures, "remarks": self.remarks, "dark": self.dark,
             "lines": len(self.lines), "subtitles": self.settings["subtitles"],
             "reading": SUBTITLES.running, "her_notes": bool(self.earlier),
+            "episode": self._name(self.episodes[-1]) if self.episodes else "",
+            "episode_seconds": int(self._now_s() - self.episodes[-1].start_s) if self.episodes else 0,
+            "episodes": len(self.episodes), "recaps": sum(1 for e in self.episodes if e.recap),
+            "recapping": bool(self._recapping),
             "last_note": self.notes[-1].seen if self.notes else "",
             # stopped a while ago and can be carried on: how far in, and the title
             "paused": {"seconds": int(self._watched_s), "title": self.title} if paused else None,
@@ -776,6 +1133,40 @@ class WatchMode:
 
     def newest_picture(self) -> bytes | None:
         return self._newest[-1][1] if self._newest else None
+
+
+def _spread(things: list, most: int) -> list:
+    """At most this many of them, spread evenly from the first to the last."""
+    if len(things) <= most:
+        return list(things)
+    if most <= 1:
+        return list(things[-1:])
+    step = (len(things) - 1) / (most - 1)
+    return [things[round(i * step)] for i in range(most)]
+
+
+def _clip(text: str, chars: int) -> str:
+    text = (text or "").strip()
+    return text if len(text) <= chars else text[:chars].rsplit(" ", 1)[0] + " …"
+
+
+def _episode_items(notes: list[Note], lines: list[Line], start_s: float) -> list[str]:
+    """An episode's notes and subtitle lines together, oldest first, timed from its start."""
+    items = [(n.at_s, 0, f"{clock(n.at_s - start_s)} [on screen] {n.seen}") for n in notes]
+    items += [(line.at_s, 1, f'{clock(line.at_s - start_s)} "{line.text}"') for line in lines]
+    return [text for _, _, text in sorted(items, key=lambda item: item[:2])]
+
+
+def _which(episodes: list[Episode]) -> str:
+    """"episodes 3–5", "episode 4" or "episodes 2, 4 and 7"; "" when some have no number."""
+    numbers = sorted({e.number for e in episodes if e.number is not None})
+    if not numbers or len(numbers) < len(episodes):
+        return ""
+    if len(numbers) == 1:
+        return f"episode {numbers[0]}"
+    if numbers == list(range(numbers[0], numbers[-1] + 1)):
+        return f"episodes {numbers[0]}–{numbers[-1]}"
+    return "episodes " + ", ".join(map(str, numbers[:-1])) + f" and {numbers[-1]}"
 
 
 def _parse_notes(reply: str) -> tuple[str, str]:

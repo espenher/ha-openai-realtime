@@ -107,6 +107,7 @@ class Cameras:
         app.router.add_post("/preview", self._preview_route)
         app.router.add_post("/watch", self._watch_route)
         app.router.add_post("/watch/settings", self._watch_settings_route)
+        app.router.add_post("/watch/episode", self._watch_episode_route)
         app.router.add_post("/watch/cut", self._watch_cut_route)
         app.router.add_get("/watch/newest.jpg", self._watch_newest_route)
         app.router.add_post("/watch/room/picture", self._room_picture_route)
@@ -258,6 +259,23 @@ class Cameras:
             ok, message = True, "Stopped. Starting again within three hours carries on from here."
         return web.json_response({"ok": ok, "message": message, **await self.status()})
 
+    async def _watch_episode_route(self, request: web.Request) -> web.Response:
+        """POST /watch/episode {number}: Espen says the next episode starts (its number if he gives one)."""
+        try:
+            data = await request.json()
+        except ValueError:
+            data = {}
+        number = data.get("number") if isinstance(data, dict) else None
+        try:
+            number = int(number) if number not in (None, "") else None
+        except (TypeError, ValueError):
+            number = None
+        if not WATCH.on:
+            return web.json_response({"ok": False, "message": "Not watching now.", **await self.status()})
+        said = await WATCH.mark_episode(number, starts_now=True)
+        return web.json_response({"ok": True, "message": said.replace("Your recap", "Her recap")
+                                  .replace("your notes", "her notes"), **await self.status()})
+
     async def _watch_settings_route(self, request: web.Request) -> web.Response:
         """POST /watch/settings {chattiness, tv_camera, corners | whole, room_corners | room_whole,
         subtitles}. The room camera's corners are saved with where it points now (the TV's view)."""
@@ -331,7 +349,8 @@ class Cameras:
         return web.json_response({"shows": show_notes.for_page()}, headers={"Cache-Control": "no-store"})
 
     async def _shows_change_route(self, request: web.Request) -> web.Response:
-        """POST /shows {do: save, id, title, notes} | {do: delete, id}."""
+        """POST /shows {do: save, id, title, notes} | {do: delete, id} |
+        {do: save_episode, id, episode, number, recap} | {do: delete_episode, id, episode}."""
         try:
             body = await request.json()
         except ValueError:

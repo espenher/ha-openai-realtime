@@ -161,6 +161,8 @@
     <p class="status" id="watchStatus" role="status"></p>
     <div id="watchNow" hidden>
       <p class="hint" id="watchCounts"></p>
+      <div class="row"><button id="watchNext">Next episode</button></div>
+      <p class="hint">Or just tell her the next episode starts. She writes her recap of the one that ended.</p>
       <img class="shot" id="watchImg" alt="The newest picture she got" hidden>
       <div class="note" id="watchNote" hidden></div>
     </div>
@@ -205,16 +207,18 @@
 
   <section class="card" id="showsCard" hidden>
     <header><h2>Her notes on what you've watched</h2><span class="pill" id="showsCount"></span></header>
-    <p class="hint">Lola writes these herself when you stop watching, and gets them back when you watch the same
-      title again. Fix a title or a mistake here, or delete them.</p>
+    <p class="hint">Lola writes these herself: a recap of each episode when the next one starts or you stop, and notes
+      on the show as a whole when you stop. She gets them back when you watch the same title again, and can read
+      them any time. Fix a title or a mistake here, or delete them.</p>
     <div id="showsList" style="margin-top: 12px"></div>
     <div id="showEdit" hidden>
       <div class="fields">
         <label class="wide">Title<input type="text" id="showTitle" maxlength="120" autocomplete="off"></label>
-        <label class="wide">Her notes<textarea id="showText" rows="12"></textarea></label>
+        <label class="wide">Her notes on the show<textarea id="showText" rows="10"></textarea></label>
       </div>
       <div class="row"><button class="primary" id="showSave">Save</button><button id="showClose">Close</button>
-        <button id="showDelete">Delete</button></div>
+        <button id="showDelete">Delete all of it</button></div>
+      <div id="showEpisodes"></div>
     </div>
     <p class="status" id="showsStatus" role="status"></p>
   </section>
@@ -525,6 +529,22 @@ async function setWatching(on) {
   button.disabled = false;
 }
 
+async function nextEpisode() {   // "Next episode": the one on now ended, the next starts
+  const out = $("watchStatus"), button = $("watchNext");
+  button.disabled = true;
+  try {
+    const response = await call("watch/episode", json({}));
+    const data = await response.json();
+    if (data.type === "status") showStatus(data);
+    out.className = "status " + (data.ok ? "ok" : "bad");
+    out.textContent = data.message || "";
+  } catch {
+    out.className = "status bad";
+    out.textContent = "Couldn't reach Lola's add-on.";
+  }
+  button.disabled = false;
+}
+
 async function forgetFilm() {   // "New film instead": the next start doesn't carry on the stopped one
   try {
     const response = await call("watch", json({ forget: true }));
@@ -589,6 +609,10 @@ function showWatch(watch) {
     $("watchCounts").textContent = `${watch.pictures} picture${watch.pictures === 1 ? "" : "s"} so far, ` +
       (watch.reading || watch.lines ? `${watch.lines} subtitle line${watch.lines === 1 ? "" : "s"} read, ` : "") +
       `${watch.remarks} remark${watch.remarks === 1 ? "" : "s"}.` +
+      (watch.episode && (watch.episodes > 1 || /^episode/.test(watch.episode))
+        ? ` Now: ${watch.episode[0].toUpperCase() + watch.episode.slice(1)}, ${clockText(watch.episode_seconds || 0)} in.` : "") +
+      (watch.recaps ? ` ${watch.recaps} recap${watch.recaps === 1 ? "" : "s"} written.` : "") +
+      (watch.recapping ? " She's writing a recap." : "") +
       (watch.her_notes ? " She has her notes on it from before." : "") +
       (watch.dark ? " The picture is black right now: is the TV on?" : "");
     const img = $("watchImg");
@@ -834,6 +858,7 @@ for (const id of ["takePhoto", "pickPhoto"]) {
 $("webcamSwitch").onchange = event => setWebcam(event.target.checked);
 $("previewBtn").onclick = preview;
 $("watchBtn").onclick = () => setWatching(!(status && status.watch && status.watch.on));
+$("watchNext").onclick = nextEpisode;
 $("watchNew").onclick = forgetFilm;
 $("watchChatty").onchange = event => watchSettings({ chattiness: event.target.value });
 $("watchSubs").onchange = event => watchSettings({ subtitles: event.target.value === "on" });
@@ -942,7 +967,8 @@ function showShows(list) {
   $("showTitles").replaceChildren(...shows.map(show => { const option = element("option"); option.value = show.title; return option; }));
   $("showsList").replaceChildren(...shows.map(show => {
     const row = element("div", "", "device"), text = element("div", show.title || "Untitled");   // (her words: never as HTML)
-    text.append(element("small", `last ${show.updated}`));
+    const recaps = (show.episodes || []).filter(e => e.recap).length;
+    text.append(element("small", `last ${show.updated}` + (recaps ? `, ${recaps} episode recap${recaps === 1 ? "" : "s"}` : "")));
     const open = element("button", "Open");
     open.onclick = () => openShow(show.id);
     row.append(text, open);
@@ -957,9 +983,41 @@ function openShow(id) {
   editing = id;
   $("showTitle").value = show.title;
   $("showText").value = show.notes;
+  showEpisodes(show);
   $("showEdit").hidden = false;
   $("showsStatus").textContent = "";
   $("showTitle").scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+
+function showEpisodes(show) {   // her recap of each episode, each to fix or delete
+  $("showEpisodes").replaceChildren(...(show.episodes || []).map(ep => {
+    const box = element("div");
+    box.style.marginTop = "14px";
+    box.append(element("h3", `${ep.label} (watched ${ep.watched}${ep.minutes ? `, ${ep.minutes} min` : ""})`));
+    const fields = element("div", "", "fields");
+    const numberLabel = element("label", "Episode number");
+    const number = element("input");
+    number.type = "number"; number.min = "1"; number.value = ep.number == null ? "" : String(ep.number);
+    numberLabel.append(number);
+    const recapLabel = element("label", "Her recap", "wide");
+    const recap = element("textarea");
+    recap.rows = 10; recap.value = ep.recap;   // (her words: never as HTML)
+    recapLabel.append(recap);
+    fields.append(numberLabel, recapLabel);
+    const row = element("div", "", "row"), save = element("button", "Save this recap"), drop = element("button", "Delete it");
+    save.onclick = () => changeShow({ do: "save_episode", id: show.id, episode: ep.id, number: number.value, recap: recap.value });
+    drop.onclick = () => {
+      if (confirm(`Delete her recap of ${ep.label.toLowerCase()}? She won't have it any more.`)) {
+        changeShow({ do: "delete_episode", id: show.id, episode: ep.id }).then(() => {
+          const fresh = shows.find(s => s.id === show.id);
+          if (fresh) showEpisodes(fresh);
+        });
+      }
+    };
+    row.append(save, drop);
+    box.append(fields, row);
+    return box;
+  }));
 }
 
 function closeShow() { editing = null; $("showEdit").hidden = true; }
@@ -967,7 +1025,7 @@ function closeShow() { editing = null; $("showEdit").hidden = true; }
 async function changeShow(body) {
   const out = $("showsStatus");
   out.className = "status wait";
-  out.textContent = body.do === "delete" ? "Deleting…" : "Saving…";
+  out.textContent = body.do.startsWith("delete") ? "Deleting…" : "Saving…";
   try {
     const response = await call("shows", json(body));
     const reply = await response.json();
@@ -995,7 +1053,7 @@ $("showSave").onclick = () => {
 $("showClose").onclick = closeShow;
 $("showDelete").onclick = () => {
   const show = shows.find(s => s.id === editing);
-  if (show && confirm(`Delete her notes on ${show.title || "this"}? She won't remember it next time you watch it.`)) {
+  if (show && confirm(`Delete her notes and all her recaps of ${show.title || "this"}? She won't remember it next time you watch it.`)) {
     changeShow({ do: "delete", id: editing });
   }
 };
