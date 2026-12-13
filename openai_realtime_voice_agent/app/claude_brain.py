@@ -171,20 +171,26 @@ WATCH_TOOL = {
     "name": WATCH_TOOL_NAME,
     "description": (
         "Start or stop watching a film or show together with Espen. While you watch, pictures "
-        "from it come to you every so often, with short notes on what's been on screen, and you "
-        "may get a turn to comment at good moments. where: 'tv' for the TV or 'pc' for his PC "
-        "screen; leave it out to use the last place. title: "
-        "the film's or show's name, if you know it (also to set it while watching). Use 'stop' "
-        "when you're done watching or taking a break. Starting again within a few hours carries "
-        "on with the same film and its notes, unless you give a different title. When you stop, "
-        "you write your own notes on it, and they come back when you watch it again. 'notes' "
-        "(with title) reads them any time, e.g. when Espen brings up something you watched."),
+        "from it come to you every so often, with short notes on what's been on screen and the "
+        "subtitles, and you may get a turn to comment at good moments. where: 'tv' for the TV or "
+        "'pc' for his PC screen; leave it out to use the last place. title: the film's or show's "
+        "name, if you know it (also to set it while watching). episode: which episode, if you know. "
+        "Use 'episode' when Espen says the next episode starts (starts_now true, the default; "
+        "episode: its number if known), or tells you which episode this is (starts_now false). Use "
+        "'stop' when you're done watching or taking a break. Starting again within a few hours "
+        "carries on with the same film and its notes, unless you give a different title; to carry "
+        "on with the next episode, start with its number. Each episode gets your own recap when "
+        "the next one starts or you stop, and you keep notes on the show as a whole; they come "
+        "back when you watch it again. 'notes' (with title, and episode for one episode's recap) "
+        "reads them any time, e.g. when Espen brings up something you watched."),
     "input_schema": {
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["start", "stop", "notes"]},
+            "action": {"type": "string", "enum": ["start", "stop", "episode", "notes"]},
             "where": {"type": "string", "enum": ["tv", "pc"]},
             "title": {"type": "string"},
+            "episode": {"type": "integer"},
+            "starts_now": {"type": "boolean"},
         },
         "required": ["action"],
     },
@@ -654,29 +660,43 @@ class ClaudeBrain(HAConversationAgent):
         return [CAMERA_TOOL, WATCH_TOOL, long_memory.TOOL]
 
     async def _watch(self, arguments: dict) -> str:
+        episode = arguments.get("episode")
+        try:
+            episode = int(episode) if episode not in (None, "") else None
+        except (TypeError, ValueError):
+            episode = None
         if arguments.get("action") == "notes":
-            return show_notes.read(str(arguments.get("title") or WATCH.title or ""))
+            return show_notes.read(str(arguments.get("title") or WATCH.title or ""), episode)
+        if arguments.get("action") == "episode":
+            return await WATCH.mark_episode(episode, starts_now=arguments.get("starts_now") is not False)
         if arguments.get("action") == "stop":
             if not WATCH.on:
                 return "You weren't watching anything."
             await WATCH.stop("she stopped it")
-            return "Stopped watching."
+            return "Stopped watching. Your recap and notes are being written quietly."
         title = arguments.get("title")
-        ok, said = await WATCH.start(arguments.get("where"), str(title) if title is not None else None)
+        ok, said = await WATCH.start(arguments.get("where"), str(title) if title is not None else None, episode)
         return said if ok else f"Couldn't start watching: {said}"
 
-    async def quiet_request(self, text: str, kind: str) -> str:
-        """A request that's never said aloud (her notes on a show, watch_mode.py): in her
-        conversation if one is open, after any turn going on. Returns her reply. (Not her
-        conversation's own turn: it doesn't keep the conversation open.)"""
+    async def quiet_request(self, text: str, kind: str, only_open: bool = False,
+                            covers_conversation: bool = False) -> str | None:
+        """A request that's never said aloud (her notes on a show, her diary entry on watching:
+        watch_mode.py): in her conversation if one is open, after any turn going on. Returns her
+        reply (None with only_open when no conversation is open). (Not her conversation's own
+        turn: it doesn't keep the conversation open.) covers_conversation: it was a diary entry
+        on the conversation so far, so its end gets none unless Espen says more."""
         _ON_TEXT.set(None)
         _SHOWN.set(())
         _EYES_TURN.set(False)
         async with self._lock:
             conversation = self._conversation_id
+            if only_open and conversation is None:
+                return None
             data = await self._send(text, conversation)
             reply = _speech(data)
             memory.log_turn(data.get("conversation_id") or conversation, kind, "", text, reply)
+            if covers_conversation:
+                self._espen_spoke = False
             return reply
 
     def _idle_s(self) -> float:
@@ -849,14 +869,15 @@ async def render_prompt(prompt: str) -> str:
 _aside_brain: ClaudeBrain | None = None   # (its API client and what it knows of models)
 
 
-async def ask_aside(text: str, tool: dict, max_tokens: int = 16000, effort: str | None = None,
+async def ask_aside(text: str | list[dict], tool: dict, max_tokens: int = 16000, effort: str | None = None,
                     timeout_s: float = 300) -> tuple[dict, dict]:
     """One request outside her conversations, as her: her own prompt (rendered as her agent
-    would) and model, text as the only message, and one tool she answers with. Used for her
-    nightly memory sorting (long_memory.py), which runs whether or not this brain answers
-    her conversations, as long as it has its API key. effort: her thinking effort at least
-    this, where she thinks adaptively. Returns (what she put in the tool, token use);
-    raises if she declined or didn't use the tool. Her prompt is never logged."""
+    would) and model, text as the only message (or content blocks: text and pictures), and one
+    tool she answers with. Used for her nightly memory sorting (long_memory.py) and her recap of
+    each episode they watch (watch_mode.py), which run whether or not this brain answers her
+    conversations, as long as it has its API key. effort: her thinking effort at least this,
+    where she thinks adaptively. Returns (what she put in the tool, token use); raises if she
+    declined or didn't use the tool. Her prompt is never logged."""
     global _aside_brain
     brain = _aside_brain = _aside_brain or ClaudeBrain()
     settings = with_brain_options(await asyncio.to_thread(read_agent_settings, PERSONA.second_agent))

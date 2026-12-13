@@ -112,7 +112,8 @@ TOOL = {
     "description": (
         "Search your older memories, for when something comes up that you only half remember or "
         "that isn't in what you know: all your notes (old ones too), your diary, your week and month "
-        "stories, and the chat log (what you two said, word for word). words: a few words to look for "
+        "stories, your notes and episode recaps on what you've watched together, and the chat log "
+        "(what you two said, word for word). words: a few words to look for "
         "(all of them must be there). from / to: dates (YYYY-MM-DD) to look between, with or without "
         "words. Gives the newest matches first, with their dates."),
     "input_schema": {"type": "object", "properties": {
@@ -530,6 +531,8 @@ def _everything(lo: date | None, hi: date | None):
         yield memory._parse(entry.get("at")), "diary", str(entry.get("text", ""))
     for week in data["weeks"]:
         yield datetime.fromisoformat(week["start"]), "week story", week["text"]
+    from app import show_notes   # (it uses memory.py, as this does)
+    yield from show_notes.memories()
     for month in data["months"]:
         yield datetime.fromisoformat(month["month"] + "-01"), "month story", month["text"]
     for path in _chat_files(lo, hi):

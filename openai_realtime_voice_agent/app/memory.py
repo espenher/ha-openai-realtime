@@ -281,7 +281,7 @@ def context() -> str:
     if recent:
         parts.append("# Your diary, lately\n" + "\n".join(
             f"- {when(_parse(d['at']))}: {d.get('text', '')}" for d in recent))
-    shows = show_notes.context_line()
+    shows = show_notes.context_part()
     if shows:
         parts.append(shows)
     parts.append(REMEMBERING)
