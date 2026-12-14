@@ -43,6 +43,21 @@ Watching a film together on the TV (watch_room.py)
   her close looks don't move it, and her turns get the film's pictures (watch_mode.py)
   instead of a glimpse, with no looks of her own.
 
+Places and walls
+- Her places are fixed spots of the room by name ("sofa", "hallway", "tv"): each is the
+  direction the camera faced when it was saved (views: pan, and tilt from level). She saves
+  them (save_view), or Espen does on the camera page. Every picture she gets says which of
+  them are in it and in which square, and which way the others are (places_text), worked
+  out from where the camera points: no picture is looked at for that.
+- Walls are directions with nothing to see (walls: from, to, in pan degrees), marked by
+  Espen on the camera page. The camera may pass one but never stops facing it: a turn into
+  a wall stops at its edge (off_walls), and a look around leaves them out (sweep). The
+  camera page and watching the TV may turn it anywhere.
+- The camera turned where it stands: one place found again shifts them all, the walls and
+  the TV's direction too (shift: her "realign", or "It faces this place now" on the page).
+  Moved somewhere else: they're all put aside (set_aside: her "moved", or the page), to be
+  named again; bringing them back swaps them with the new ones.
+
 When she can't see
 - The webcam switch (lola_webcam_switch) is off: her eyes are closed, whatever she asks.
 - Optional lola_eyes_privacy_switch: a switch that hides the lens while it's on (Tapo's
@@ -112,6 +127,10 @@ SETTLE_WAIT_S = 10        # her next turn waits at most this long for the camera
 DRIFT_WAIT_S = 1.5        # ... and this long when it's only drifting while she talked
 DRIFT_GAP_S = 15          # her eyes drift at most this often (the motor can be heard)
 STEP = {"left": 30.0, "right": 30.0, "up": 15.0, "down": 15.0}   # a turn with no number
+SWEEP_GAP = 60.0          # look around: directions this far apart ...
+SWEEP_INSET = 25.0        # ... the outermost this far in from a wall or an end of its range ...
+SWEEP_MAX = 6             # ... at most this many (3 x 2) ...
+OPEN_MIN = 10.0           # ... and none in a gap between walls narrower than this
 
 # This camera's numbers (a Tapo C260; checked against the real one with measure()). Each can
 # be changed in SETTINGS_FILE under "tune".
@@ -135,7 +154,7 @@ TUNING = {
 }
 SWEEP = (-150.0, -90.0, -30.0, 30.0, 90.0, 150.0)   # look around: these directions, 3 x 2
 
-ACTIONS = ("look", "zoom", "turn", "look_around", "save_view", "forget_view")
+ACTIONS = ("look", "zoom", "turn", "look_around", "save_view", "forget_view", "realign", "moved")
 TOOL_NAME = "eyes"
 TOOL = {
     "name": TOOL_NAME,
@@ -156,8 +175,14 @@ TOOL = {
         "turns to put it in the middle, as eyes follow what they look at); 'turn' with to = a "
         "saved view, 'home', or a direction like 'left 40' or 'up 15' (degrees), or with at = a "
         "square to centre (a few seconds, then you get the new view); 'look_around' (the whole room in one picture, about 25 "
-        "seconds: to find something out of view); 'save_view' with name (names the way you're "
-        "facing, e.g. 'desk', to turn back to later); 'forget_view' with name. In active mode a "
+        "seconds: to find something out of view); 'save_view' with name (names the place you're "
+        "facing, e.g. 'sofa', to turn back to later: fixed parts of the room only, never things "
+        "that get moved around); 'forget_view' with name; 'realign' with name and at (Espen "
+        "turned the camera where it stands: that place is at this square of your last picture "
+        "now, and all your places shift with it); 'moved' (only when Espen says he moved the "
+        "camera somewhere else: your places are put aside, then look_around and name them "
+        "again). Each picture says which of your places are in it. Walls Espen marked have "
+        "nothing to see, and the camera never stops facing them. In active mode a "
         "small picture of what's in front of you already comes with each turn. Otherwise use "
         "your eyes when Espen asks you to, or when seeing would help with what he asked. They "
         "only work while he has the camera switched on."),
@@ -368,6 +393,100 @@ def limit_note(asked: tuple[float, float], moved: tuple[float, float], why: str 
     return f" (The camera can't turn {' or '.join(ends)}{why}.)" if ends else ""
 
 
+def _walls(value) -> list[list[float]]:
+    """Walls as saved ([[from, to], ...], pan degrees): checked, in order, overlapping ones joined."""
+    walls = []
+    for wall in value if isinstance(value, list) else []:
+        try:
+            a, b = sorted((float(wall[0]), float(wall[1])))
+        except (TypeError, ValueError, IndexError):
+            continue
+        if b - a >= 1:
+            walls.append([round(a, 1), round(b, 1)])
+    joined: list[list[float]] = []
+    for a, b in sorted(walls):
+        if joined and a <= joined[-1][1]:
+            joined[-1][1] = max(joined[-1][1], b)
+        else:
+            joined.append([a, b])
+    return joined
+
+
+def wall_at(pan: float, walls) -> tuple[float, float] | None:
+    """The wall this direction is in (its edges aren't), if any."""
+    for a, b in walls:
+        if a < pan < b:
+            return (a, b)
+    return None
+
+
+def off_walls(target: float, now: float | None, walls) -> tuple[float, tuple[float, float] | None]:
+    """A direction to turn to, out of a wall it's in: that wall's edge on the side the camera
+    is on (else the nearer edge). (direction, the wall it was in or None)."""
+    wall = wall_at(target, walls)
+    if wall is None:
+        return target, None
+    a, b = wall
+    if now is not None and now <= a:
+        return a, wall
+    if now is not None and now >= b:
+        return b, wall
+    return (a if target - a <= b - target else b), wall
+
+
+def wall_words(wall) -> str:
+    return f"{direction(wall[0], 0)} to {direction(wall[1], 0)}"
+
+
+def wall_note(wall) -> str:
+    """Why a turn stopped short at a wall."""
+    return f" (That way is only wall ({wall_words(wall)}), so it stopped at the edge.)"
+
+
+def sweep(walls, limit: float) -> list[float]:
+    """Look around: directions spread over the open parts of its range (SWEEP when there are
+    no walls)."""
+    if not walls:
+        return list(SWEEP)
+    parts, start = [], -limit
+    for a, b in walls:
+        if min(a, limit) > start:
+            parts.append((start, min(a, limit)))
+        start = max(start, b)
+    if start < limit:
+        parts.append((start, limit))
+    if len(parts) > 1:
+        parts = [part for part in parts if part[1] - part[0] >= OPEN_MIN] or parts
+    out = []
+    for a, b in parts:
+        inner = (b - a) - 2 * SWEEP_INSET
+        n = round(inner / SWEEP_GAP) + 1 if inner > 0 else 1
+        out += [a + SWEEP_INSET + inner * i / (n - 1) for i in range(n)] if n > 1 else [(a + b) / 2]
+    if len(out) > SWEEP_MAX:
+        out = [out[round(i * (len(out) - 1) / (SWEEP_MAX - 1))] for i in range(SWEEP_MAX)]
+    return [round(pan, 1) for pan in out]
+
+
+def places_text(pan: float, tilt: float, places: dict, tune: dict) -> str:
+    """Which places are in a picture taken facing (pan, tilt from level), and in which
+    square; which way the others are. 'In this picture: sofa (around C4). Out of view:
+    hallway (left 70°).'"""
+    inside, outside = [], []
+    for name, (p, t) in places.items():
+        dp, dt = p - pan, t - tilt
+        x, y = 0.5 + dp / tune["h_fov"], 0.5 - dt / tune["v_fov"]
+        if 0 <= x < 1 and 0 <= y < 1:
+            inside.append((x, f"{name} (around {COLUMNS[int(x * len(COLUMNS))]}{int(y * ROWS) + 1})"))
+        else:
+            outside.append((abs(dp), f"{name} ({turned_words(dp, dt if abs(dp) < tune['h_fov'] / 2 else 0)})"))
+    parts = []
+    if inside:
+        parts.append("In this picture: " + ", ".join(text for _, text in sorted(inside)) + ".")
+    if outside:
+        parts.append("Out of view: " + ", ".join(text for _, text in sorted(outside)) + ".")
+    return " ".join(parts)
+
+
 def _redact(text: str) -> str:
     """No login in the log (rtsp://user:password@...)."""
     return re.sub(r"(\w+://)[^/@\s]+@", r"\1…@", text)
@@ -547,6 +666,8 @@ class Turning:
         self.pan: float | None = None
         self.tilt: float | None = None
         self._tried = -1e9
+        self.walls: list[list[float]] = []   # (Eyes's own list: directions it never stops facing)
+        self.last_wall: tuple[float, float] | None = None   # the wall that stopped its last turn short
 
     @property
     def known(self) -> bool:
@@ -588,13 +709,24 @@ class Turning:
             return abs(t["x_deg"]), abs(t["y_deg"])
         return t["pan_range"] / 2, t["tilt_range"] / 2
 
+    def _aim(self, pan: float, walls: bool = True) -> float:
+        """A direction to turn to, within its range and (walls) out of the walls: last_wall
+        says which one it was in."""
+        pan_limit = self._limits()[0]
+        pan = min(max(pan, -pan_limit), pan_limit)
+        self.last_wall = None
+        if walls and self.walls:
+            pan, self.last_wall = off_walls(pan, self.pan, self.walls)
+        return pan
+
     def room(self, pan: float, tilt: float) -> tuple[float, float]:
-        """How much of a turn by (pan, tilt) fits in its range from where it points (all of
-        it when that isn't known)."""
+        """How much of a turn by (pan, tilt) fits in its range from where it points, short of
+        the walls (all of it when that isn't known)."""
         if not self.known:
+            self.last_wall = None
             return pan, tilt
-        pan_limit, tilt_limit = self._limits()
-        return (min(max(self.pan + pan, -pan_limit), pan_limit) - self.pan,
+        tilt_limit = self._limits()[1]
+        return (self._aim(self.pan + pan) - self.pan,
                 min(max(self.tilt + tilt, -tilt_limit), tilt_limit) - self.tilt)
 
     def at_ends(self) -> list[str]:
@@ -668,19 +800,19 @@ class Turning:
         self.pan, self.tilt = -t["pan_range"] / 2, -t["tilt_range"] / 2
         logger.info("👁️ the camera found its stops (where it points is known again)")
 
-    async def by(self, pan: float, tilt: float) -> tuple[float, float]:
-        """Turn by these many degrees (kept within its range, when where it points is known).
-        Returns how far it really turned."""
+    async def by(self, pan: float, tilt: float, walls: bool = True) -> tuple[float, float]:
+        """Turn by these many degrees (kept within its range and, with walls, out of them,
+        when where it points is known). Returns how far it really turned."""
         t = self.tune
         if await self.direct() and await self.refresh():
-            pan_limit, tilt_limit = self._limits()
+            tilt_limit = self._limits()[1]
             start = (self.pan, self.tilt)
-            await self._go(min(max(self.pan + pan, -pan_limit), pan_limit),
-                           min(max(self.tilt + tilt, -tilt_limit), tilt_limit))
+            await self._go(self._aim(self.pan + pan, walls), min(max(self.tilt + tilt, -tilt_limit), tilt_limit))
             return self.pan - start[0], self.tilt - start[1]
+        self.last_wall = None
         if self.known:
-            pan_limit, tilt_limit = self._limits()
-            pan = min(max(self.pan + pan, -pan_limit), pan_limit) - self.pan
+            tilt_limit = self._limits()[1]
+            pan = self._aim(self.pan + pan, walls) - self.pan
             tilt = min(max(self.tilt + tilt, -tilt_limit), tilt_limit) - self.tilt
         for degrees, per_unit, axis in ((pan, t["pan_per_unit"], "pan"), (tilt, t["tilt_per_unit"], "tilt")):
             if abs(degrees) < 1:
@@ -697,14 +829,14 @@ class Turning:
         await asyncio.sleep(t["settle_s"])
         return pan, tilt
 
-    async def to(self, pan: float, tilt: float) -> None:
+    async def to(self, pan: float, tilt: float, walls: bool = True) -> None:
         if await self.direct():
-            pan_limit, tilt_limit = self._limits()
-            await self._go(min(max(pan, -pan_limit), pan_limit), min(max(tilt, -tilt_limit), tilt_limit))
+            tilt_limit = self._limits()[1]
+            await self._go(self._aim(pan, walls), min(max(tilt, -tilt_limit), tilt_limit))
             return
         if not self.known:
             await self.calibrate()
-        await self.by(pan - self.pan, tilt - self.tilt)
+        await self.by(pan - self.pan, tilt - self.tilt, walls)
 
 
 # ---------- her eyes ----------
@@ -727,9 +859,13 @@ class Eyes:
         self.settings = self._load()
         self.tune = TUNING | {k: float(v) for k, v in (self.settings.get("tune") or {}).items() if k in TUNING}
         self.views: dict[str, list[float]] = dict(self.settings.get("views") or {})
+        self.walls: list[list[float]] = _walls(self.settings.get("walls"))   # (turning has this same list)
+        self.on_shift: Callable[[float], None] | None = None   # the places shifted: the TV's direction too (watch_mode)
         self.feed = Feed(self.small_url)
         self.cam = onvif_ptz.Camera(self.rtsp) if self.rtsp else None   # (its own ONVIF, for where it points)
         self.turning = Turning(self.entity, self.tune, self.cam) if (self.entity or self.cam) else None
+        if self.turning is not None:
+            self.turning.walls = self.walls
         self.on_look: Callable[[str, bytes], Awaitable[str]] | None = None
         self._active: Callable[[], bool] = lambda: False
         self._free: Callable[[], bool] = lambda: False
@@ -788,6 +924,7 @@ class Eyes:
 
     def _save(self) -> None:
         self.settings["views"] = self.views
+        self.settings["walls"] = self.walls
         try:
             SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
             SETTINGS_FILE.write_text(json.dumps(self.settings, indent=1), encoding="utf-8")
@@ -988,9 +1125,11 @@ class Eyes:
         followed = self._since_given() != (0.0, 0.0)   # (the camera has turned since her last picture)
         if not fresh and not followed and self._seen is not None and change(frame.thumb, self._seen.thumb) < SAME:
             return f"(Your eyes: nothing has changed in front of you since your last picture. {self.facing()})", [], ("same",)
-        text = f"(Your eyes, now: {self.facing()} Letters along the top, numbers down the side, for pointing ([eyes C3] in your reply turns the camera there while you talk)."
-        if fresh and self.views:
-            text += " " + self.views_text()
+        places = self.in_view()
+        text = (f"(Your eyes, now: {self.facing()}{' ' + places if places else ''} Letters along the top, numbers "
+                "down the side, for pointing ([eyes C3] in your reply turns the camera there while you talk).")
+        if fresh and (self.views or self.walls):
+            text += " " + (self.walls_text() if places else self.views_text())
         self._given(frame)
         return text + ")", [with_grid(frame.jpeg)], ("seen", frame)
 
@@ -1018,9 +1157,22 @@ class Eyes:
         return f"You're facing {direction(pan, tilt)}{tail}."
 
     def views_text(self) -> str:
-        if not self.views:
-            return "No saved views yet."
-        return "Saved views: " + ", ".join(f"{name} ({direction(*at)})" for name, at in self.views.items()) + "."
+        text = ("Your places: " + ", ".join(f"{name} ({direction(*at)})" for name, at in self.views.items()) + "."
+                if self.views else "No places saved yet.")
+        return text + (" " + self.walls_text() if self.walls else "")
+
+    def walls_text(self) -> str:
+        if not self.walls:
+            return ""
+        return ("Walls (nothing to see there, and the camera never stops facing them): "
+                + ", ".join(wall_words(wall) for wall in self.walls) + ".")
+
+    def in_view(self) -> str:
+        """Her places in the picture she's given now (in which square), and which way the rest are."""
+        turning = self.turning
+        if turning is None or not turning.known or not self.views or self.watching:
+            return ""
+        return places_text(turning.pan, turning.tilt - self.tune["level_tilt"], self.views, self.tune)
 
     # ----- her eyes tool (claude_brain.py) -----
 
@@ -1030,7 +1182,7 @@ class Eyes:
             return Seen("Your eyes aren't set up.", [])
         if not await self.switch_on(now=True):
             return Seen(CLOSED, [])
-        if do in ("turn", "look_around", "save_view") and self.turning is None:
+        if do in ("turn", "look_around", "save_view", "realign") and self.turning is None:
             return Seen("Your eyes can't turn: the add-on doesn't know the camera's entity.", [])
         if do in ("turn", "look_around") and self.watching:
             return Seen("While you're watching the film together, the camera stays on the TV. You can still look "
@@ -1050,6 +1202,11 @@ class Eyes:
             return self._save_view(str(arguments.get("name") or ""))
         if do == "forget_view":
             return self._forget_view(str(arguments.get("name") or ""))
+        if do == "moved":
+            return Seen(self.set_aside() + " Look around, then name the places again with save_view (as Espen "
+                        "tells you, or as you recognise them). He marks the walls again on the camera page.", [])
+        if do == "realign":
+            return self._realign(str(arguments.get("name") or ""), str(arguments.get("at") or ""))
         if not await self._open():
             return Seen("Your eyes didn't open: no picture came from the camera.", [])
         if do == "zoom":
@@ -1074,7 +1231,7 @@ class Eyes:
         logger.info("👁️ she looks")
         self._given(frame)
         glance = GLANCE if self.turning is not None and not self.watching else ""
-        return Seen(" ".join(filter(None, [said, "What's in front of you now.", self.facing(), glance])),
+        return Seen(" ".join(filter(None, [said, "What's in front of you now.", self.facing(), self.in_view(), glance])),
                     [with_grid(frame.jpeg)], frame)
 
     async def _zoom(self, at: str) -> Seen:
@@ -1110,7 +1267,7 @@ class Eyes:
         if asked == (0.0, 0.0):
             return ""
         pan, tilt = turning.room(*asked)
-        note = limit_note(asked, (pan, tilt), " to put it in the middle")
+        note = wall_note(turning.last_wall) if turning.last_wall else limit_note(asked, (pan, tilt), " to put it in the middle")
         if abs(pan) < 2 and abs(tilt) < 2:
             return note
         self._gaze, self._gaze_wait = asyncio.create_task(self._centre(pan, tilt)), SETTLE_WAIT_S
@@ -1165,7 +1322,8 @@ class Eyes:
             asked = (off[0] * t["h_fov"], off[1] * t["v_fov"])
             moved = await turning.by(*asked)
             said = (f"Turned to centre {at.upper()} ({turned_words(*moved)})." if max(map(abs, moved)) >= 1
-                    else "The camera didn't move.") + limit_note(asked, moved)
+                    else "The camera didn't move.") + (wall_note(turning.last_wall) if turning.last_wall
+                                                       else limit_note(asked, moved))
         elif words in ("home", "back", "back home") or self._view(words):
             name = "home" if words in ("back", "back home") else words
             name = self._view(name) or name
@@ -1178,7 +1336,8 @@ class Eyes:
             target = (pan, tilt + t["level_tilt"])
             calibrated = turning.known
             await turning.to(*target)
-            said = f"Turned to {name}." + ("" if calibrated else " (The camera found its stops first.)")
+            said = (f"Turned to {name}." + ("" if calibrated else " (The camera found its stops first.)")
+                    + (wall_note(turning.last_wall) if turning.last_wall else ""))
         else:
             moves = re.findall(r"(left|right|up|down)\s*(\d+(?:\.\d+)?)?", words)
             if not moves:
@@ -1189,7 +1348,8 @@ class Eyes:
             tilt = sum((float(n) if n else STEP[w]) * (1 if w == "up" else -1) for w, n in moves if w in ("up", "down"))
             moved = await turning.by(pan, tilt)
             said = (f"Turned {turned_words(*moved)}." if max(map(abs, moved)) >= 1
-                    else "The camera didn't move.") + limit_note((pan, tilt), moved)
+                    else "The camera didn't move.") + (wall_note(turning.last_wall) if turning.last_wall
+                                                       else limit_note((pan, tilt), moved))
         logger.info(f"👁️ she turns ({said})")
         seen = await self._look_after_turn(said)
         return seen
@@ -1201,7 +1361,8 @@ class Eyes:
         from app.cameras import CAMERAS
         await CAMERAS.note_seen("webcam", [frame.jpeg])
         self._given(frame)
-        return Seen(f"{said} What's in front of you now. {self.facing()}", [with_grid(frame.jpeg)], frame)
+        return Seen(" ".join(filter(None, [said, "What's in front of you now.", self.facing(), self.in_view()])),
+                    [with_grid(frame.jpeg)], frame)
 
     async def _look_around(self) -> Seen:
         turning, t = self.turning, self.tune
@@ -1209,8 +1370,11 @@ class Eyes:
         logger.info("👁️ she looks around")
         await turning.calibrate()
         tilt = before[1] if before else t["level_tilt"]
+        directions = sweep(self.walls, turning._limits()[0])
+        if not directions:
+            return Seen("Everywhere the camera turns is marked as wall, so there's nothing to look around at.", [])
         tiles = []
-        for pan in SWEEP:
+        for pan in directions:
             await turning.to(pan, tilt)
             frame = await self.feed.next_after(time.monotonic())
             label = direction(pan, 0) + "".join(f" ({n})" for n, at in self.views.items() if abs(at[0] - pan) <= 30)
@@ -1243,7 +1407,7 @@ class Eyes:
             try:
                 if view is not None and self.turning is not None:
                     await self.turning.refresh()
-                    await self.turning.to(float(view[0]), float(view[1]))
+                    await self.turning.to(float(view[0]), float(view[1]), walls=False)
                 if not await self._open():
                     self.watching = False
                     return "No picture came from the room camera."
@@ -1273,7 +1437,7 @@ class Eyes:
             self._until = time.monotonic() + LINGER_S
             try:
                 await self.turning.refresh()
-                moved = await self.turning.by(pan, tilt)
+                moved = await self.turning.by(pan, tilt, walls=False)
             except (onvif_ptz.OnvifError, RuntimeError, aiohttp.ClientError, asyncio.TimeoutError) as e:
                 return {"ok": False, "message": f"It couldn't turn ({onvif_ptz.redact(str(e))[:160]})."}
         note = limit_note((pan, tilt), moved).strip(" ()")
@@ -1334,6 +1498,143 @@ class Eyes:
         """A look she used her tool for gave her the whole view."""
         if seen.view is not None:
             self._saw(seen.view)
+
+    # ----- her places and walls -----
+
+    def _realign(self, name: str, at: str) -> Seen:
+        """Her realign: that place is at this square of her last picture now."""
+        found = self._view(name)
+        if found is None:
+            return Seen(f"There's no place called {name}. {self.views_text()}", [])
+        box = area(at)
+        if box is None:
+            return Seen(f"Say where {found} is in your last picture: a square like 'D3'.", [])
+        if not self.turning.known:
+            return Seen("Which way the camera faces isn't known yet: look first, then realign.", [])
+        box = self._now_box(box)
+        here = self.turning.pan + ((box[0] + box[2]) / 2 - 0.5) * self.tune["h_fov"]
+        return Seen(f"{found.capitalize()} is at {at.upper()} now. " + self.shift(here - self.views[found][0]), [])
+
+    def shift(self, degrees: float) -> str:
+        """The camera was turned where it stands: every place, wall and the TV's direction is
+        this many degrees further right now. What changed, in words."""
+        degrees = round(degrees, 1)
+        if abs(degrees) < 1:
+            return "Nothing needed to shift: it's where it was."
+        self.views = {name: [round(at[0] + degrees, 1), at[1]] for name, at in self.views.items()}
+        self.walls[:] = _walls([[a + degrees, b + degrees] for a, b in self.walls])
+        self._save()
+        if self.on_shift is not None:
+            self.on_shift(degrees)
+        limit = self.turning._limits()[0] if self.turning is not None else 180.0
+        lost = [name for name, at in self.views.items() if abs(at[0]) > limit]
+        logger.info(f"👁️ her places shifted {turned_words(degrees, 0)} ({len(self.views)} places, {len(self.walls)} walls)")
+        return (f"Everything shifted {turned_words(degrees, 0)}: the places, the walls and the TV's direction."
+                + (f" Out of the camera's reach now: {', '.join(lost)}." if lost else ""))
+
+    def set_aside(self, swap: bool = False) -> str:
+        """The camera was moved somewhere else: the places and walls are put aside (any put
+        aside before are let go). swap: the ones put aside come back, and these go aside."""
+        before = self.settings.get("set_aside") or {}
+        if not swap and not self.views and not self.walls:
+            return "There are no places or walls to put aside."
+        if self.views or self.walls:
+            self.settings["set_aside"] = {"at": time.strftime("%d %b %H:%M"), "views": self.views, "walls": list(self.walls)}
+        else:   # (swapping with nothing: nothing is put aside)
+            self.settings.pop("set_aside", None)
+        self.views = dict(before.get("views") or {}) if swap else {}
+        self.walls[:] = _walls(before.get("walls")) if swap else []
+        self._save()
+        logger.info(f"👁️ her places {'swapped with the ones put aside' if swap else 'put aside'}")
+        if swap:
+            return f"The places and walls from before are back (the newer ones are put aside). {self.views_text()}"
+        return "Your places and the walls are put aside (Espen can bring them back on the camera page)."
+
+    def places_for_page(self) -> dict:
+        turning = self.turning
+        known = turning is not None and turning.known
+        aside = self.settings.get("set_aside") or {}
+        return {"turns": turning is not None, "range": turning._limits()[0] if turning is not None else 170.0,
+                "h_fov": self.tune["h_fov"], "pan": round(turning.pan, 1) if known else None,
+                "places": [{"name": name, "pan": at[0], "tilt": at[1], "words": direction(*at)}
+                           for name, at in sorted(self.views.items(), key=lambda kv: kv[1][0])],
+                "walls": self.walls, "watching": self.watching,
+                "aside": {"at": aside.get("at"), "places": len(aside.get("views") or {}),
+                          "walls": len(aside.get("walls") or [])} if aside else None}
+
+    async def from_page(self, body: dict) -> tuple[bool, str]:
+        """The camera page changes her places and walls. body: {do: save, name} (where it points
+        now) | {do: delete, name} | {do: wall, from, to} | {do: delete_wall, index} |
+        {do: turn_to, pan} | {do: realign, name} (it faces that place now) | {do: moved} |
+        {do: bring_back}."""
+        do, turning = str(body.get("do") or ""), self.turning
+        if turning is None:
+            return False, "The room camera can't turn, so it has no places."
+        if do in ("save", "realign", "turn_to") and self.watching:
+            return False, "You're watching the TV together: the camera stays on the TV until you stop."
+        if do == "delete":
+            name = str(body.get("name") or "")
+            if name not in self.views:
+                return False, "There's no such place."
+            del self.views[name]
+            self._save()
+            return True, f"Deleted {name}."
+        if do == "wall":
+            try:
+                a, b = sorted((float(body["from"]), float(body["to"])))
+            except (KeyError, TypeError, ValueError):
+                return False, "Point at both ends of the wall first."
+            if b - a < 1:
+                return False, "Both ends are the same direction: turn to the wall's other end first."
+            self.walls[:] = _walls(self.walls + [[a, b]])
+            self._save()
+            return True, f"Wall from {direction(a, 0)} to {direction(b, 0)} saved."
+        if do == "delete_wall":
+            try:
+                del self.walls[int(body.get("index"))]
+            except (TypeError, ValueError, IndexError):
+                return False, "There's no such wall."
+            self._save()
+            return True, "Wall deleted."
+        if do == "moved":
+            said = self.set_aside()
+            if not said.startswith("Your"):
+                return False, said
+            return True, ("Her places and the walls are put aside: you can bring them back here. Name the places "
+                          "again (or ask her to look around and name them), mark the walls, and set the TV's "
+                          "corners again under Watch together.")
+        if do == "bring_back":
+            if not self.settings.get("set_aside"):
+                return False, "Nothing was put aside."
+            return True, self.set_aside(swap=True).replace("Your places", "Her places")
+        if not await self.switch_on(now=True):
+            return False, f"The room camera is switched off ({self.switch})."
+        async with self._lock:
+            try:
+                await turning.refresh()
+                if not turning.known:
+                    await turning.calibrate()
+                if do == "turn_to":
+                    self._until = time.monotonic() + LINGER_S
+                    await turning.to(float(body.get("pan") or 0), turning.tilt, walls=False)
+                    return True, f"Facing {direction(turning.pan, turning.tilt - self.tune['level_tilt'])}."
+            except (onvif_ptz.OnvifError, RuntimeError, aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+                return False, f"It couldn't turn ({onvif_ptz.redact(str(e))[:160]})."
+        if not turning.known:
+            return False, "Which way the camera faces isn't known."
+        name = re.sub(r"\s+", " ", str(body.get("name") or "")).strip().lower()[:40]
+        if do == "save":
+            if not name:
+                return False, "Give the place a name."
+            self.views[name] = [round(turning.pan, 1), round(turning.tilt - self.tune["level_tilt"], 1)]
+            self._save()
+            logger.info(f"👁️ a place saved on the camera page ({len(self.views)} now)")
+            return True, f"Saved: {name} is {direction(*self.views[name])}."
+        if do == "realign":
+            if name not in self.views:
+                return False, "Pick one of her places."
+            return True, self.shift(turning.pan - self.views[name][0])
+        return False, "Nothing to do."
 
     # ----- checking the camera's numbers (the camera page, for Espen and me) -----
 
@@ -1462,7 +1763,7 @@ class Eyes:
                 "picture_age_s": round(time.monotonic() - frame.at, 1) if frame else None,
                 "pictures_kept": len(self.feed.frames), "switch": self._switch_state,
                 "person_sensor": self.person, "privacy_switch": self.privacy, "gap_min": self.gap_s / 60,
-                "facing": self.facing(), "views": self.views, "tune": dict(self.tune)}
+                "facing": self.facing(), "views": self.views, "walls": self.walls, "tune": dict(self.tune)}
 
 
 EYES = Eyes()

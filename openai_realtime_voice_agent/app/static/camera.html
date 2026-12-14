@@ -89,6 +89,16 @@
   .device { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); }
   .device > div { flex: 1; min-width: 0; }
   .device small { display: block; color: var(--muted); font-size: 13px; }
+  .strip { position: relative; height: 64px; margin-top: 12px; border-radius: 10px; border: 1px solid var(--line);
+    background: var(--bg); cursor: pointer; overflow: hidden; touch-action: manipulation; }
+  .strip .wall { position: absolute; top: 0; bottom: 0;
+    background: repeating-linear-gradient(45deg, var(--line) 0 6px, transparent 6px 12px); }
+  .strip .seen { position: absolute; top: 0; bottom: 0; background: color-mix(in srgb, var(--accent) 16%, transparent); }
+  .strip .now { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--accent); }
+  .strip .place { position: absolute; bottom: 0; height: 16px; width: 2px; margin-left: -1px; background: var(--text); }
+  .strip .label { position: absolute; transform: translateX(-50%); font-size: 12px; white-space: nowrap; pointer-events: none; }
+  .strip .label.up { top: 4px; } .strip .label.mid { top: 24px; }
+  .stripEnds { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin-top: 4px; }
   .device code { font: 700 24px/1 ui-monospace, Consolas, monospace; letter-spacing: .12em; }
   .device button { padding: 8px 12px; min-height: 40px; flex: none; }
   .asking { background: var(--soft); border-radius: 12px; padding: 12px; margin-bottom: 12px; border: 0; flex-wrap: wrap; }
@@ -132,6 +142,46 @@
     <div class="row"><button id="previewBtn">Preview (only you see it)</button></div>
     <p class="status" id="previewStatus" role="status"></p>
     <img class="shot" id="preview" alt="Webcam preview" hidden>
+  </section>
+
+  <section class="card" id="placesCard" hidden>
+    <header><h2>Places in the room</h2><span class="pill" id="placesCount"></span></header>
+    <p class="hint">Fixed spots she knows by name. Every picture she gets says which of them are in it, and where.
+      Walls are directions with nothing to see: she never stops the camera facing one.</p>
+    <div class="strip" id="placesStrip" role="button" aria-label="Turn the room camera to this direction"></div>
+    <div class="stripEnds"><span>◀ Its left end</span><span>Straight ahead</span><span>Its right end ▶</span></div>
+    <p class="hint">The shaded band is what it sees now. Tap the strip to turn it there.</p>
+    <p class="hint" id="placesWatching" hidden>You're watching the TV together: the camera stays on the TV until you stop.</p>
+    <div class="row">
+      <button class="turn placeTurn" data-pan="-15" aria-label="Turn left">◀ Left</button>
+      <button class="turn placeTurn" data-tilt="5" aria-label="Turn up">▲ Up</button>
+      <button class="turn placeTurn" data-tilt="-5" aria-label="Turn down">▼ Down</button>
+      <button class="turn placeTurn" data-pan="15" aria-label="Turn right">Right ▶</button>
+    </div>
+    <div class="row"><button id="placesLook">See its picture (only you)</button></div>
+    <img class="shot" id="placesImg" alt="The room camera's picture" hidden>
+    <p class="status" id="placesStatus" role="status"></p>
+
+    <h3>Name where it points</h3>
+    <div class="fields"><label class="wide">Place<input type="text" id="placeName" maxlength="40" placeholder="e.g. sofa"></label></div>
+    <div class="row"><button class="primary" id="placeSave">Save this place</button></div>
+    <p class="status" id="placeSaveStatus" role="status"></p>
+    <div id="placesList"></div>
+
+    <h3>Walls</h3>
+    <p class="hint">Turn to one end of a wall and press One end here. Then turn to its other end.</p>
+    <div class="row"><button id="wallStart">One end here</button><button id="wallEnd" disabled>Other end here</button></div>
+    <p class="status" id="wallStatus" role="status"></p>
+    <div id="wallsList"></div>
+
+    <h3>Moved the camera?</h3>
+    <p class="hint">Turned it where it stands: point it at one of her places and pick that place. Everything else
+      turns with it, the TV's direction too.</p>
+    <div class="fields"><label class="wide">It faces<select id="realignPlace"></select></label></div>
+    <div class="row"><button id="realignBtn">It faces this place now</button></div>
+    <p class="hint">Put it somewhere else: her places and walls are put aside, to be named again. You can bring them back.</p>
+    <div class="row"><button id="movedBtn">I moved it somewhere else</button><button id="bringBack" hidden>Bring back the old places</button></div>
+    <p class="status" id="movedStatus" role="status"></p>
   </section>
 
   <section class="card">
@@ -807,6 +857,9 @@ function showStatus(message) {
     ? `${source} Her switch for it (${cam.switch}) doesn't exist in Home Assistant yet.`
     : cam.allowed === "unknown" ? `${source} Couldn't read her switch (${cam.switch}).` : source;
   showWatch(message.watch);
+  const placesHere = cam.source === "eyes" && Boolean(cam.turns);
+  if (placesHere && $("placesCard").hidden) refreshPlaces(true);
+  $("placesCard").hidden = !placesHere;
 }
 
 function showPhone() {
@@ -876,7 +929,7 @@ $("tvCamera").onchange = event => {   // another camera: its own corners
   $("cornersStatus").textContent = "";
   watchSettings({ tv_camera: event.target.value });
 };
-document.querySelectorAll(".turn").forEach(button => {
+document.querySelectorAll(".turn:not(.placeTurn)").forEach(button => {
   button.onclick = () => turnRoom(Number(button.dataset.pan || 0), Number(button.dataset.tilt || 0));
 });
 setInterval(() => showWatchClock(), 1000);
@@ -1057,6 +1110,188 @@ $("showDelete").onclick = () => {
     changeShow({ do: "delete", id: editing });
   }
 };
+
+// ---------- her places and walls in the room (app/eyes.py) ----------
+
+let places = null;      // the last from the add-on: {range, h_fov, pan, places, walls, watching, aside}
+let wallFrom = null;    // one end of a wall being marked
+
+function stripAt(pan) { return ((pan + places.range) / (2 * places.range)) * 100; }
+
+function dir(pan) {
+  return Math.abs(pan) < 5 ? "straight ahead" : `${pan < 0 ? "left" : "right"} ${Math.round(Math.abs(pan))}°`;
+}
+
+function band(className, from, to) {
+  const part = element("div", "", className);
+  part.style.left = `${stripAt(Math.max(from, -places.range))}%`;
+  part.style.right = `${100 - stripAt(Math.min(to, places.range))}%`;
+  return part;
+}
+
+function showPlaces(data) {
+  places = data;
+  $("placesCount").textContent = `${data.places.length} place${data.places.length === 1 ? "" : "s"}`;
+  const parts = data.walls.map(([a, b]) => band("wall", a, b));
+  if (data.pan !== null) {
+    const now = element("div", "", "now");
+    now.style.left = `${stripAt(data.pan)}%`;
+    parts.push(band("seen", data.pan - data.h_fov / 2, data.pan + data.h_fov / 2), now);
+  }
+  data.places.forEach((place, i) => {
+    const tick = element("div", "", "place"), label = element("div", place.name, `label ${i % 2 ? "mid" : "up"}`);
+    tick.style.left = label.style.left = `${stripAt(place.pan)}%`;
+    parts.push(tick, label);
+  });
+  $("placesStrip").replaceChildren(...parts);
+  $("placesWatching").hidden = !data.watching;
+  document.querySelectorAll(".placeTurn, #placeSave, #realignBtn").forEach(b => b.disabled = data.watching);
+  $("placesList").replaceChildren(...data.places.map(place => {
+    const row = element("div", "", "device"), text = element("div", place.name);   // (names as text, never HTML)
+    text.append(element("small", place.words));
+    const go = element("button", "Turn there"), drop = element("button", "Delete");
+    go.disabled = data.watching;
+    go.onclick = () => placesTurnTo(place.pan);
+    drop.onclick = () => { if (confirm(`Delete the place "${place.name}"?`)) changePlaces({ do: "delete", name: place.name }, "placeSaveStatus"); };
+    row.append(text, go, drop);
+    return row;
+  }));
+  $("wallsList").replaceChildren(...data.walls.map(([a, b], index) => {
+    const row = element("div", "", "device"), drop = element("button", "Delete");
+    drop.onclick = () => changePlaces({ do: "delete_wall", index }, "wallStatus");
+    row.append(element("div", `Wall: ${dir(a)} to ${dir(b)}`), drop);
+    return row;
+  }));
+  const select = $("realignPlace"), kept = select.value;
+  select.replaceChildren(...data.places.map(place => { const option = element("option", place.name); option.value = place.name; return option; }));
+  if (data.places.some(place => place.name === kept)) select.value = kept;
+  $("realignBtn").disabled = data.watching || !data.places.length;
+  $("bringBack").hidden = !data.aside;
+  if (data.aside) $("bringBack").textContent = `Bring back the ${data.aside.places} places put aside ${data.aside.at}`;
+}
+
+async function refreshPlaces(always = false) {
+  if ((document.hidden || $("placesCard").hidden) && !always) return;
+  try {
+    const response = await call("eyes/places", { cache: "no-store" });
+    if (response.ok) showPlaces(await response.json());
+  } catch { /* the socket says when it's gone */ }
+}
+
+async function changePlaces(body, outId = "placesStatus") {
+  const out = $(outId);
+  out.className = "status wait";
+  out.textContent = body.do === "turn_to" ? "Turning…" : "One moment…";
+  try {
+    const data = await (await call("eyes/places", json(body))).json();
+    out.className = "status " + (data.ok ? "ok" : "bad");
+    out.textContent = data.message || "";
+    if (data.places) showPlaces(data);
+    return Boolean(data.ok);
+  } catch {
+    out.className = "status bad";
+    out.textContent = "Couldn't reach Lola's add-on.";
+    return false;
+  }
+}
+
+async function placesPicture(always = false) {   // only while he has the picture open (or asks for it)
+  if (!always && $("placesImg").hidden) return;
+  const out = $("placesStatus");
+  try {
+    const response = await call("watch/room/picture", { method: "POST" });
+    if (!(response.headers.get("Content-Type") || "").startsWith("image/")) {
+      const data = await response.json().catch(() => ({}));
+      out.className = "status bad";
+      out.textContent = data.message || `No picture (HTTP ${response.status}).`;
+      return;
+    }
+    const img = $("placesImg");
+    if (img.src.startsWith("blob:")) URL.revokeObjectURL(img.src);
+    img.src = URL.createObjectURL(await response.blob());
+    img.hidden = false;
+  } catch {
+    out.className = "status bad";
+    out.textContent = "Couldn't reach Lola's add-on.";
+  }
+}
+
+async function placesTurnTo(pan) {
+  if (await changePlaces({ do: "turn_to", pan })) await placesPicture();
+}
+
+$("placesStrip").onclick = event => {
+  if (!places || places.watching) return;
+  const box = event.currentTarget.getBoundingClientRect();
+  placesTurnTo(Math.round(-places.range + (event.clientX - box.left) / box.width * 2 * places.range));
+};
+document.querySelectorAll(".placeTurn").forEach(button => {
+  button.onclick = async () => {
+    const out = $("placesStatus"), arrows = document.querySelectorAll(".placeTurn");
+    arrows.forEach(b => b.disabled = true);
+    out.className = "status wait";
+    out.textContent = "Turning…";
+    try {
+      const data = await (await call("watch/room/turn", json({ pan: Number(button.dataset.pan || 0), tilt: Number(button.dataset.tilt || 0) }))).json();
+      out.className = "status " + (data.ok ? "ok" : "bad");
+      out.textContent = data.message || "";
+      await refreshPlaces(true);
+      await placesPicture();
+    } catch {
+      out.className = "status bad";
+      out.textContent = "Couldn't reach Lola's add-on.";
+    }
+    arrows.forEach(b => b.disabled = Boolean(places && places.watching));
+  };
+});
+$("placesLook").onclick = () => placesPicture(true);
+$("placeSave").onclick = async () => {
+  const name = $("placeName").value.trim();
+  if (!name) {
+    $("placeSaveStatus").className = "status bad";
+    $("placeSaveStatus").textContent = "Give the place a name.";
+    return;
+  }
+  if (await changePlaces({ do: "save", name }, "placeSaveStatus")) $("placeName").value = "";
+};
+$("wallStart").onclick = async () => {
+  await refreshPlaces(true);
+  const out = $("wallStatus");
+  if (!places || places.pan === null) {
+    out.className = "status bad";
+    out.textContent = "Which way the camera faces isn't known yet: turn it once first.";
+    return;
+  }
+  wallFrom = places.pan;
+  $("wallEnd").disabled = false;
+  out.className = "status";
+  out.textContent = `One end: ${dir(wallFrom)}. Now turn to the other end and press Other end here.`;
+};
+$("wallEnd").onclick = async () => {
+  await refreshPlaces(true);
+  if (wallFrom === null || !places || places.pan === null) return;
+  if (await changePlaces({ do: "wall", from: wallFrom, to: places.pan }, "wallStatus")) {
+    wallFrom = null;
+    $("wallEnd").disabled = true;
+  }
+};
+$("realignBtn").onclick = () => {
+  const name = $("realignPlace").value;
+  if (name && confirm(`Is the camera pointing at ${name} now? All her places and walls turn with it.`)) {
+    changePlaces({ do: "realign", name }, "movedStatus");
+  }
+};
+$("movedBtn").onclick = () => {
+  if (confirm("Put her places and walls aside? Only if the camera stands somewhere else now. You can bring them back.")) {
+    changePlaces({ do: "moved" }, "movedStatus");
+  }
+};
+$("bringBack").onclick = () => {
+  if (confirm("Bring back the places and walls put aside? The ones there are now are put aside instead.")) {
+    changePlaces({ do: "bring_back" }, "movedStatus");
+  }
+};
+setInterval(refreshPlaces, 10000);
 
 showPhone();
 connect();

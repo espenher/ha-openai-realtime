@@ -1058,6 +1058,7 @@ class WebSocketHandler:
             return await _say_unprompted("", wait_s=0, agent_text=text, images=[picture], kind="eyes", only_her=True)
 
         EYES.connect(active=lambda: ACTIVE.on, free=lambda: ACTIVE.free, on_look=_eyes_look)
+        EYES.on_shift = WATCH.shift_room_view
         MIC_TEST.connect(self._send_phase,
                          lambda: bool(self._websockets) and phase_emitter._current in (None, "idle") and not ACTIVE.on)
 

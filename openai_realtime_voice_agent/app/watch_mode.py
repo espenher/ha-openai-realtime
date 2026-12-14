@@ -355,6 +355,13 @@ class WatchMode:
                 ROOM_TV.subtitles(self)
         self._save()
 
+    def shift_room_view(self, degrees: float) -> None:
+        """The room camera was turned where it stands (eyes.py's shift): the TV is this many
+        degrees further right of it now."""
+        view = self.settings.get("room_view")
+        if view:
+            self.change(room_view=[round(view[0] + degrees, 1), view[1]])
+
     def camera(self) -> str:
         """What watches the TV: "room" (the room camera) unless it isn't set up or he picked the webcam."""
         if self.settings.get("tv_camera") == "webcam" or not ROOM_TV.usable:

@@ -116,6 +116,8 @@ class Cameras:
         app.router.add_post("/eyes/tune", self._eyes_tune_route)
         app.router.add_post("/eyes/measure", self._eyes_measure_route)
         app.router.add_get("/eyes/onvif", self._eyes_onvif_route)
+        app.router.add_get("/eyes/places", self._places_route)
+        app.router.add_post("/eyes/places", self._places_change_route)
         app.router.add_get("/shows", self._shows_route)
         app.router.add_post("/shows", self._shows_change_route)
         app.router.add_get("/door", self._door_route)
@@ -341,6 +343,21 @@ class Cameras:
         except (ValueError, TypeError):
             return web.json_response({"ok": False, "message": "Say how far: pan and tilt in degrees."}, status=400)
         return web.json_response(await EYES.page_turn(pan, tilt))
+
+    # Her places and walls in the room (eyes.py): names and directions, no pictures.
+
+    async def _places_route(self, request: web.Request) -> web.Response:
+        return web.json_response(EYES.places_for_page(), headers={"Cache-Control": "no-store"})
+
+    async def _places_change_route(self, request: web.Request) -> web.Response:
+        """POST /eyes/places {do: save | delete | wall | delete_wall | turn_to | realign | moved |
+        bring_back, ...} (eyes.Eyes.from_page)."""
+        try:
+            body = await request.json()
+        except ValueError:
+            return web.json_response({"ok": False, "message": "Not JSON."}, status=400)
+        ok, message = await EYES.from_page(body if isinstance(body, dict) else {})
+        return web.json_response({"ok": ok, "message": message, **EYES.places_for_page()})
 
     # The lock on her page (door.py): which devices are in, and which ask to be.
 
