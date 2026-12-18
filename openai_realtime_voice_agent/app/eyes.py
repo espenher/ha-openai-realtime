@@ -157,6 +157,7 @@ SEEN_STILL_S = 3.0        # somebody the person sensor notices counts as where t
 BACK_MIN_DEG = 15.0       # turning back to where somebody was last noticed: only when it points further away than this
 BACK_AFTER_S = 60.0       # after a look of her own somewhere else, back there after this long
 HOLD_S = 90.0             # a turn she chose herself (her eyes tool) isn't undone by his talking for this long
+QUIET_SENSOR_S = 1800.0   # active mode this long without the person sensor noticing anybody: a warning in the log
 BACK_WAIT_S = 4.0         # her turn waits at most this long for the camera to turn back to him
 # Looking about, and looking properly
 DEFAULT_WANDER_MIN = 7.0  # a look somewhere else in the room about this often in active mode (camera page; 0: never)
@@ -199,14 +200,16 @@ TOOL = {
         "letters A-H along the top and numbers 1-5 down the side, so you can point at a square "
         "like C3 (squares mean the last whole picture you were given). Turning is yours to do, "
         "like turning your head: never ask whether you should and don't offer to, just do it. "
-        "When Espen asks you to look at something (or at him), or wants to know something "
+        "Where you look is up to you all the time, not only when you're asked: when Espen talks to "
+        "you and isn't in your picture, turn to where he is, as anybody turns to whoever is "
+        "talking to them. When Espen asks you to look at something (or at him), or wants to know something "
         "you'd have to see, don't answer from a glance: first turn to what matters (do 'turn' "
         "with at = its square), then answer from the new picture. Only skip that when it's in "
         "the middle already (D3 or E3). When it isn't in the picture at all, turn to the saved "
         "view where it should be, or look_around and then turn to it. While you're just "
-        "talking, let your eyes wander as anybody's do: [eyes C3] anywhere in your reply "
-        "(never spoken) turns the camera to C3 while you talk, for whatever has caught your "
-        "interest. do: 'look' (what's in front of you now); 'zoom' with at = a square or a range like 'C3' or 'B2-D4' (a sharp "
+        "talking, let your eyes wander as anybody's do: [eyes C3] or [eyes sofa] (a square, or "
+        "one of your places) anywhere in your reply (never spoken) turns the camera there while "
+        "you talk, for whatever has caught your interest or whoever you're talking to. do: 'look' (what's in front of you now); 'zoom' with at = a square or a range like 'C3' or 'B2-D4' (a sharp "
         "close-up from the camera's full picture; when it's off the middle, the camera then "
         "turns to put it in the middle, as eyes follow what they look at); 'turn' with to = a "
         "saved view, 'home', or a direction like 'left 40' or 'up 15' (degrees), or with at = a "
@@ -974,6 +977,10 @@ class Eyes:
         self._wander_at = 0.0            # when she next looks about (0: not set yet)
         self._looked_at: dict[str, float] = {}   # her places: when she last looked at each (looking about)
         self._second_at = -1e9           # her last second look after her eyes drifted
+        self.person_on_at = 0.0          # when the person sensor last noticed somebody (time.time(); 0: not since starting)
+        self._person_mono = -1e9         # ... the same, time.monotonic()
+        self._pos_read = -1e9            # when where the camera points was last asked (for noting where somebody is)
+        self._quiet_warned = False       # warned that the person sensor stays quiet (once per active mode)
 
     # ----- setup -----
 
@@ -1104,8 +1111,10 @@ class Eyes:
         now = time.monotonic()
         active = self._active()
         if active and not self._was_active:
-            self._opened_at, self._wander_at, self._back_due = now, 0.0, 0.0
+            self._opened_at, self._wander_at, self._back_due, self._quiet_warned = now, 0.0, 0.0, False
         self._was_active = active
+        if self.person and not self.watching and await self.switch_on():   # (switched off: nothing noted either)
+            await self._read_person(now, active)
         wanted = (active or now < self._until or self.watching) and await self.switch_on()
         if wanted:
             if not self.feed.running:
@@ -1132,13 +1141,6 @@ class Eyes:
             return
         score = change(frame.thumb, self._seen.thumb if self._seen else None)
         self._big = self._big + 1 if score > BIG else 0
-        if self.person and now - self._person_read >= PERSON_EVERY_S:
-            state, self._person_read = await self._state(self.person), now
-            if state == "on" and self._person_on is False:
-                self._person_at = now
-            self._person_on = state == "on" if state in ("on", "off") else self._person_on
-        if self._person_on:
-            self._note_person(now)
         appeared = now - self._person_at <= PERSON_KEEP_S
         why = "person" if appeared else "change" if self._big >= BIG_FRAMES else ""
         if (self._looking or self.on_look is None or self._lock.locked() or self._turning_now()
@@ -1342,6 +1344,34 @@ class Eyes:
             logger.warning(f"👁️ the camera couldn't turn {why}: {onvif_ptz.redact(str(e))}")
             return False
 
+    async def _read_person(self, now: float, active: bool) -> None:
+        """The camera's person sensor, every PERSON_EVERY_S, in active mode or not: when it
+        notices somebody, that's where somebody is (_note_person), so the camera knows where to
+        turn back to before active mode is even on."""
+        if now - self._person_read < PERSON_EVERY_S:
+            return
+        state, self._person_read = await self._state(self.person), now
+        if state == "on" and self._person_on is False:
+            self._person_at = now
+        if state == "on":
+            self.person_on_at, self._person_mono = time.time(), now
+        self._person_on = state == "on" if state in ("on", "off") else self._person_on
+        turning = self.turning
+        if self._person_on and turning is not None:
+            if turning.by_camera and now - self._pos_read >= 60 and not self._lock.locked():
+                self._pos_read = now
+                try:
+                    await turning.refresh()   # (it may have been turned some other way: the Tapo app)
+                except Exception:
+                    pass
+            self._note_person(now)
+        if (active and not self._quiet_warned
+                and now - max(self._opened_at, self._person_mono) > QUIET_SENSOR_S):
+            self._quiet_warned = True
+            logger.warning(f"👁️ the camera's person sensor ({self.person}) hasn't noticed anybody in "
+                           f"{QUIET_SENSOR_S / 60:.0f} min of active mode. If somebody was in view, its detections "
+                           "aren't reaching Home Assistant (reloading HA's ONVIF integration fixed that on 2026-12-18).")
+
     def _note_person(self, now: float) -> None:
         """The person sensor notices somebody: where the camera points is where somebody is,
         once it has been still a moment."""
@@ -1460,8 +1490,9 @@ class Eyes:
         text = " ".join(filter(None, [
             "(Your eyes, now:", self.facing(), places, self.last_noticed(),
             BEFORE_WORDS if before else "",
-            "Letters along the top, numbers down the side, for pointing ([eyes C3] in your reply turns the camera "
-            "there while you talk)."]))
+            "Letters along the top, numbers down the side, for pointing ([eyes C3]"
+            + (f", or a place like [eyes {next(iter(self.views))}]," if self.views else "")
+            + " in your reply turns the camera there while you talk)."]))
         if fresh and (self.views or self.walls):
             text += " " + (self.walls_text() if places else self.views_text())
         self._given(frame)
@@ -1927,6 +1958,19 @@ class Eyes:
             return f"The places and walls from before are back (the newer ones are put aside). {self.views_text()}"
         return "Your places and the walls are put aside (Espen can bring them back on the camera page)."
 
+    def _noticed_for_page(self) -> dict | None:
+        """When the camera last noticed somebody, and where it pointed then (for the page)."""
+        at = self.person_on_at or self.person_seen_at
+        if not at:
+            return None
+        where = ""
+        if self.person_seen is not None:
+            seen = self.person_seen
+            near = min(self.views.items(), key=lambda kv: abs(kv[1][0] - seen[0]), default=None)
+            where = (near[0] if near and abs(near[1][0] - seen[0]) <= NEAR_VIEW_DEG
+                     else direction(seen[0], seen[1] - self.tune["level_tilt"]))
+        return {"ago_s": round(time.time() - at), "where": where}
+
     def places_for_page(self) -> dict:
         turning = self.turning
         known = turning is not None and turning.known
@@ -1937,6 +1981,7 @@ class Eyes:
                            for name, at in sorted(self.views.items(), key=lambda kv: kv[1][0])],
                 "walls": self.walls, "watching": self.watching,
                 "keep_in_view": self.keep_in_view, "wander_minutes": self.wander_min,
+                "person_sensor": bool(self.person), "noticed": self._noticed_for_page(),
                 "aside": {"at": aside.get("at"), "places": len(aside.get("views") or {}),
                           "walls": len(aside.get("walls") or [])} if aside else None}
 

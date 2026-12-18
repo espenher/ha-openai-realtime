@@ -182,6 +182,7 @@
     <p class="hint">In active mode: when it points away and sees nobody, it turns back to where it last noticed
       somebody, so her picture has you in it. Also a minute after she looked somewhere else. Not for 1½ minutes
       after she or you turned it on purpose.</p>
+    <p class="hint" id="noticedLine"></p>
     <div class="fields"><label class="wide">She looks about on her own<select id="wanderMinutes">
       <option value="0">Never</option><option value="3">About every 3 minutes</option>
       <option value="5">About every 5 minutes</option><option value="7">About every 7 minutes</option>
@@ -1147,6 +1148,17 @@ function band(className, from, to) {
   return part;
 }
 
+function noticedWords(data) {   // when the camera last noticed somebody (its person detection)
+  if (!data.person_sensor) return "The camera has no person detection set up, so it doesn't know where to turn back to.";
+  const seen = data.noticed;
+  const fix = " If that stays so while you're in view, its detections aren't reaching Home Assistant: reload the ONVIF "
+    + "integration (Settings → Devices & services → ONVIF → ⋮ → Reload).";
+  if (!seen) return "The camera hasn't noticed anybody since Lola's add-on started." + fix;
+  const s = seen.ago_s, ago = s < 90 ? "just now" : s < 5400 ? `${Math.round(s / 60)} min ago`
+    : s < 172800 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} days ago`;
+  return `The camera last noticed somebody ${ago}${seen.where ? `, facing ${seen.where}` : ""}.` + (s > 86400 ? fix : "");
+}
+
 function showPlaces(data) {
   places = data;
   $("placesCount").textContent = `${data.places.length} place${data.places.length === 1 ? "" : "s"}`;
@@ -1187,6 +1199,7 @@ function showPlaces(data) {
   $("bringBack").hidden = !data.aside;
   if (data.aside) $("bringBack").textContent = `Bring back the ${data.aside.places} places put aside ${data.aside.at}`;
   if (document.activeElement !== $("keepInView")) $("keepInView").checked = Boolean(data.keep_in_view);
+  $("noticedLine").textContent = noticedWords(data);
   const minutes = $("wanderMinutes");
   if (document.activeElement !== minutes) {
     const value = String(data.wander_minutes ?? 7);
