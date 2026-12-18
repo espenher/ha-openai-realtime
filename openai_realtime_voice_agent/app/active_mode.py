@@ -171,6 +171,7 @@ class ActiveMode:
         self._closing_at = 0.0        # when it ended while she talked: mic audio is dropped until she's done
         self._send_replying = None
         self._hold_reply = self._release_reply = None
+        self._he_talks = None
         self._holding = False         # her answer waits: somebody began talking (_wait_for_him)
 
     # ---------- setup ----------
@@ -197,7 +198,7 @@ class ActiveMode:
                     + (f"{len(voice.known)} voice prints" if voice.known is not None else "no voice print yet"))
 
     def connect(self, *, phase, send_listening, send_idle, take_turn, take_back, interrupt, woken, page,
-                overheard, send_replying=None, hold_reply=None, release_reply=None) -> None:
+                overheard, send_replying=None, hold_reply=None, release_reply=None, he_talks=None) -> None:
         """phase(): her current phase. send_listening(), send_idle(), send_replying(): async, to the device.
         take_turn(text): async, she gets what he said; False if she can't now.
         take_back(): async, drops the answer she's working out; what she'd been asked ("" if
@@ -205,10 +206,12 @@ class ActiveMode:
         woken(): async, the wake word was said. page(message): to the avatar pages.
         overheard(text): what he said that she isn't asked about (chat log).
         hold_reply(): her answer waits before its first word; False if she has begun it (or
-        there's none). release_reply(): it may go on."""
+        there's none). release_reply(): it may go on. he_talks(): he began talking (her eyes
+        turn back to him, eyes.py)."""
         self._phase, self._send_listening, self._send_idle = phase, send_listening, send_idle
         self._send_replying = send_replying
         self._hold_reply, self._release_reply = hold_reply, release_reply
+        self._he_talks = he_talks
         self._take_turn, self._take_back, self._interrupt, self._on_woken = take_turn, take_back, interrupt, woken
         self._page, self._log_overheard = page, overheard
         self._talk_over = os.environ.get("ACTIVE_MODE_INTERRUPT", "true").strip().lower() != "false"
@@ -459,6 +462,11 @@ class ActiveMode:
                         self._holding = True
                         asyncio.create_task(self._wait_for_him())
                 else:   # he began talking
+                    if self._he_talks is not None:
+                        try:
+                            self._he_talks()
+                        except Exception as e:
+                            logger.warning(f"🎧 her eyes couldn't turn back to him: {e!r}")
                     if self._handed_over and self._his.talking and not self._holding:   # (not just an "mm")
                         asyncio.create_task(self._went_on())
                     if time.monotonic() < self._window_until and self._phase() in (None, "idle"):

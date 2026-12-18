@@ -174,6 +174,24 @@
     <p class="status" id="wallStatus" role="status"></p>
     <div id="wallsList"></div>
 
+    <h3>How she looks</h3>
+    <div class="toggle">
+      <span>Turn back to you when you talk</span>
+      <label class="switch"><input type="checkbox" id="keepInView" aria-label="Turn the camera back to you when you talk"><span></span></label>
+    </div>
+    <p class="hint">In active mode: when it points away and sees nobody, it turns back to where it last noticed
+      somebody, so her picture has you in it. Also a minute after she looked somewhere else. Not for 1½ minutes
+      after she or you turned it on purpose.</p>
+    <div class="fields"><label class="wide">She looks about on her own<select id="wanderMinutes">
+      <option value="0">Never</option><option value="3">About every 3 minutes</option>
+      <option value="5">About every 5 minutes</option><option value="7">About every 7 minutes</option>
+      <option value="10">About every 10 minutes</option><option value="15">About every 15 minutes</option>
+      <option value="20">About every 20 minutes</option>
+    </select></label></div>
+    <p class="hint">In active mode, when it's been quiet a while: the camera turns to a place she hasn't looked at
+      for a while (never a wall). She glances first and only says something if something catches her eye.</p>
+    <p class="status" id="lookStatus" role="status"></p>
+
     <h3>Moved the camera?</h3>
     <p class="hint">Turned it where it stands: point it at one of her places and pick that place. Everything else
       turns with it, the TV's direction too.</p>
@@ -1168,6 +1186,17 @@ function showPlaces(data) {
   $("realignBtn").disabled = data.watching || !data.places.length;
   $("bringBack").hidden = !data.aside;
   if (data.aside) $("bringBack").textContent = `Bring back the ${data.aside.places} places put aside ${data.aside.at}`;
+  if (document.activeElement !== $("keepInView")) $("keepInView").checked = Boolean(data.keep_in_view);
+  const minutes = $("wanderMinutes");
+  if (document.activeElement !== minutes) {
+    const value = String(data.wander_minutes ?? 7);
+    if (![...minutes.options].some(option => option.value === value)) {   // (set some other way: shown as it is)
+      const option = element("option", `About every ${value} minutes`);
+      option.value = value;
+      minutes.append(option);
+    }
+    minutes.value = value;
+  }
 }
 
 async function refreshPlaces(always = false) {
@@ -1286,6 +1315,8 @@ $("movedBtn").onclick = () => {
     changePlaces({ do: "moved" }, "movedStatus");
   }
 };
+$("keepInView").onchange = event => changePlaces({ do: "settings", keep_in_view: event.target.checked }, "lookStatus");
+$("wanderMinutes").onchange = event => changePlaces({ do: "settings", wander_minutes: Number(event.target.value) }, "lookStatus");
 $("bringBack").onclick = () => {
   if (confirm("Bring back the places and walls put aside? The ones there are now are put aside instead.")) {
     changePlaces({ do: "bring_back" }, "movedStatus");

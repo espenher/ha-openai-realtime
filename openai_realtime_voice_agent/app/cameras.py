@@ -351,7 +351,7 @@ class Cameras:
 
     async def _places_change_route(self, request: web.Request) -> web.Response:
         """POST /eyes/places {do: save | delete | wall | delete_wall | turn_to | realign | moved |
-        bring_back, ...} (eyes.Eyes.from_page)."""
+        bring_back | settings, ...} (eyes.Eyes.from_page)."""
         try:
             body = await request.json()
         except ValueError:

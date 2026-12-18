@@ -26,7 +26,7 @@ from app.persona import CONFIG as PERSONA, SECOND, STATE as PERSONA_STATE, TtsGa
 from app.avatar import HUB as AVATAR, AvatarTags, AvatarTap
 from app.avatar_body import TOUCH_NOTE_S, avatar_instructions, body_tag_action, describe_activity
 from app.cameras import CAMERAS
-from app.claude_brain import DIRECT, Brains
+from app.claude_brain import DIRECT, Brains, glance as eyes_glance
 from app.door import DOOR
 from app.eyes import EYES
 from app.ha_agent import MODE as AGENT_MODE, AgentReplies
@@ -1050,14 +1050,26 @@ class WebSocketHandler:
 
         WATCH.on_diary = _watch_diary
 
-        async def _eyes_look(text: str, picture: bytes) -> str:
-            """Her eyes caught something between turns in active mode (eyes.py): a turn of her
-            own with the picture, only if she's free right now."""
-            if ha_agent is None or not await DIRECT.wanted():
-                return "direct brain off"
-            return await _say_unprompted("", wait_s=0, agent_text=text, images=[picture], kind="eyes", only_her=True)
+        async def _eyes_ready() -> bool:
+            """Whether she can have a look of her own (only her direct brain sees pictures)."""
+            return ha_agent is not None and await DIRECT.wanted()
 
-        EYES.connect(active=lambda: ACTIVE.on, free=lambda: ACTIVE.free, on_look=_eyes_look)
+        async def _eyes_look(text: str, pictures: list[bytes]) -> str:
+            """A look of her own between turns in active mode (eyes.py): a turn of her own with
+            the pictures, only if she's free right now."""
+            if not await _eyes_ready():
+                return "direct brain off"
+            return await _say_unprompted("", wait_s=0, agent_text=text, images=pictures, kind="eyes", only_her=True)
+
+        async def _eyes_glance(text: str, picture: bytes) -> str | None:
+            """Her quiet glance before a look of her own (eyes.py): where she'd like to look
+            properly. None when she can't glance (then her look goes without)."""
+            if not await _eyes_ready():
+                return None
+            return await eyes_glance(text, picture)
+
+        EYES.connect(active=lambda: ACTIVE.on, free=lambda: ACTIVE.free, on_look=_eyes_look,
+                     on_glance=_eyes_glance, ready=_eyes_ready)
         EYES.on_shift = WATCH.shift_room_view
         MIC_TEST.connect(self._send_phase,
                          lambda: bool(self._websockets) and phase_emitter._current in (None, "idle") and not ACTIVE.on)
@@ -1398,6 +1410,7 @@ class WebSocketHandler:
             overheard=_log_overheard,
             hold_reply=_hold_active_reply,
             release_reply=_release_active_reply,
+            he_talks=EYES.he_talks,
         )
 
         if self._serializer is not None:

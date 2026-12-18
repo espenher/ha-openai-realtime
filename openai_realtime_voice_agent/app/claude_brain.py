@@ -78,7 +78,7 @@ import aiohttp
 
 from app import long_memory, memory, show_notes
 from app.cameras import CAMERA_NAMES, CAMERAS
-from app.eyes import EYES, TOOL as EYES_TOOL, TOOL_NAME as EYES_TOOL_NAME
+from app.eyes import EYES, GLANCE_TOOL as EYES_GLANCE_TOOL, TOOL as EYES_TOOL, TOOL_NAME as EYES_TOOL_NAME
 from app.eyes_drift import DriftTags
 from app.ha_agent import HA_API, HAConversationAgent, _headers, _speech
 from app.pc_link import PC_LINK, WHAT as LOOK_KINDS
@@ -870,14 +870,16 @@ _aside_brain: ClaudeBrain | None = None   # (its API client and what it knows of
 
 
 async def ask_aside(text: str | list[dict], tool: dict, max_tokens: int = 16000, effort: str | None = None,
-                    timeout_s: float = 300) -> tuple[dict, dict]:
+                    timeout_s: float = 300, quick: bool = False, cache_ttl: str | None = None) -> tuple[dict, dict]:
     """One request outside her conversations, as her: her own prompt (rendered as her agent
     would) and model, text as the only message (or content blocks: text and pictures), and one
     tool she answers with. Used for her nightly memory sorting (long_memory.py) and her recap of
     each episode they watch (watch_mode.py), which run whether or not this brain answers her
     conversations, as long as it has its API key. effort: her thinking effort at least this,
-    where she thinks adaptively. Returns (what she put in the tool, token use); raises if she
-    declined or didn't use the tool. Her prompt is never logged."""
+    where she thinks adaptively. quick: as little thinking as her model allows (a glance).
+    cache_ttl: "1h" keeps her prompt cached an hour, not five minutes, and nothing else is
+    cached (for requests minutes apart). Returns (what she put in the tool, token use); raises
+    if she declined or didn't use the tool. Her prompt is never logged."""
     global _aside_brain
     brain = _aside_brain = _aside_brain or ClaudeBrain()
     settings = with_brain_options(await asyncio.to_thread(read_agent_settings, PERSONA.second_agent))
@@ -886,12 +888,17 @@ async def ask_aside(text: str | list[dict], tool: dict, max_tokens: int = 16000,
     args["max_tokens"] = max(int(args.get("max_tokens") or 0), max_tokens)
     order = ["low", "medium", "high", "xhigh", "max"]
     current = (args.get("output_config") or {}).get("effort")
-    if effort and (args.get("thinking") or {}).get("type") == "adaptive" and current in order \
+    adaptive = (args.get("thinking") or {}).get("type") == "adaptive"
+    if effort and adaptive and current in order \
             and effort in order and order.index(current) < order.index(effort):
         args["output_config"] = {**args["output_config"], "effort": effort}
+    if quick and adaptive:
+        args["output_config"] = {**(args.get("output_config") or {}), "effort": "low"}
     block = {"type": "text", "text": system}
     if "cache_control" in args:
-        block["cache_control"] = {"type": "ephemeral"}
+        block["cache_control"] = {"type": "ephemeral", "ttl": cache_ttl} if cache_ttl else {"type": "ephemeral"}
+        if cache_ttl:
+            args.pop("cache_control")   # (the rest differs every time: not worth writing to the cache)
     request = {**args, "system": [block], "tools": [tool], "messages": [{"role": "user", "content": text}]}
     client = brain._anthropic().with_options(timeout=timeout_s, max_retries=2)
 
@@ -919,6 +926,17 @@ async def ask_aside(text: str | list[dict], tool: dict, max_tokens: int = 16000,
         if part.type == "tool_use" and part.name == tool["name"] and isinstance(part.input, dict):
             return part.input, used
     raise RuntimeError(f"she answered without using {tool['name']} (stopped: {message.stop_reason})")
+
+
+async def glance(text: str, picture: bytes) -> str:
+    """Her quiet glance before a look of her own (eyes.py): where in the picture she'd like to
+    look properly (a square, "here" or "nothing"). Never spoken, and not in her conversation.
+    Her prompt stays cached an hour: glances come minutes apart."""
+    answer, used = await ask_aside([{"type": "text", "text": text}, _image(picture)], EYES_GLANCE_TOOL,
+                                   max_tokens=2000, timeout_s=60, quick=True, cache_ttl="1h")
+    logger.info(f"👁️ her glance: {str(answer.get('at') or '')[:12]!r} (input {used['input']}, "
+                f"+{used['cache_read']} cached, {used['cache_write']} newly cached, output {used['output']})")
+    return str(answer.get("at") or "")
 
 
 # ---------- which brain answers ----------

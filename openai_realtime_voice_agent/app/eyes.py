@@ -3,10 +3,26 @@
 How she sees
 - In active mode her eyes are open. Each of her turns comes with a small picture of what's
   in front of her (GLIMPSE_WIDTH wide, about 300 tokens), or, when nothing has changed since
-  her last one, a line saying so (for_turn). Between turns, when something happens in view
-  (the camera sees a person, or the picture changes a lot) and she hasn't had the view for
-  the gap (lola_eyes_gap_minutes), she gets a turn of her own with the picture, and may say
-  something or nothing (on_look). Never in the first FIRST_LOOK_S of active mode.
+  her last one, a line saying so (for_turn). When something is moving in it, two smaller
+  pictures from BEFORE_S seconds earlier come first (_before), so she sees what's going on
+  rather than one still. Her plain looks and looks of her own get them too.
+- Looks of her own, between turns in active mode (on_look), never in the first FIRST_LOOK_S:
+  when something happens in view (the camera sees a person, or the picture changes a lot)
+  and she hasn't had the view for the gap (lola_eyes_gap_minutes); and, when it's quiet,
+  every wander_minutes or so (camera page) a look somewhere else in the room: a place she
+  hasn't looked at for a while, never a wall.
+  Each starts with a quiet glance (on_glance: her, through claude_brain.ask_aside, never
+  spoken): she names a square she'd like to see properly, or nothing. The camera turns to
+  put it in the middle, and only then does she get her turn, with that view and a sharp
+  close-up of its middle, and may say something or nothing. When nothing caught her eye,
+  there's no turn at all.
+- She keeps Espen in view (keep_in_view, on the camera page). The add-on remembers where
+  the camera pointed when its person sensor last noticed somebody (person_seen). When he
+  starts talking in active mode (he_talks), the camera sees nobody and points elsewhere,
+  it turns back there at once, so the picture with her turn has him in it. After a look of
+  her own elsewhere it turns back after BACK_AFTER_S. A turn she chose with her tool is
+  left alone for HOLD_S (he may have asked for it). When that spot is out of view, her
+  pictures say where somebody was last noticed.
 - With her eyes tool (claude_brain.py) she looks, zooms in (a sharp close-up cut from the
   camera's full picture), turns the camera, sweeps the whole room into one picture, and
   saves named views to turn back to (use). Outside active mode that's all there is: she
@@ -14,8 +30,9 @@ How she sees
 - Turning is hers to do, without asking (TOOL says so). A deliberate look goes look, turn
   to what matters, look again: a plain look's answer tells her to (GLANCE), unless it's in
   the middle already. While she's just talking she writes "[eyes C3]" in her reply and the
-  camera drifts there as she speaks, without anybody waiting (drift; eyes_drift.py). When
-  something catches her eye, she turns to it before she says anything (LOOK_PROMPT).
+  camera drifts there as she speaks, without anybody waiting (drift; eyes_drift.py). In
+  active mode she then gets a second look at it, once it's there and she's done talking
+  (_second_look), and may add something or nothing.
 - Her pictures have letters along the top and numbers down the side (COLUMNS x ROWS
   squares), so she can point: "zoom C3", "turn H2" (centre that square).
 - When she zooms in on something off the middle, the camera then turns to put it in the
@@ -77,6 +94,7 @@ import io
 import json
 import logging
 import os
+import random
 import re
 import time
 from collections import deque
@@ -131,6 +149,23 @@ SWEEP_GAP = 60.0          # look around: directions this far apart ...
 SWEEP_INSET = 25.0        # ... the outermost this far in from a wall or an end of its range ...
 SWEEP_MAX = 6             # ... at most this many (3 x 2) ...
 OPEN_MIN = 10.0           # ... and none in a gap between walls narrower than this
+# Movement: the earlier pictures that come with one (each BEFORE_WIDTH wide, about 80 tokens)
+BEFORE_S = (2.0, 1.0)     # this many seconds before it ...
+BEFORE_WIDTH = 320        # ... when it differs from one of them at least TUNING's "moved"
+# Keeping Espen in view
+SEEN_STILL_S = 3.0        # somebody the person sensor notices counts as where the camera points once it's been still this long
+BACK_MIN_DEG = 15.0       # turning back to where somebody was last noticed: only when it points further away than this
+BACK_AFTER_S = 60.0       # after a look of her own somewhere else, back there after this long
+HOLD_S = 90.0             # a turn she chose herself (her eyes tool) isn't undone by his talking for this long
+BACK_WAIT_S = 4.0         # her turn waits at most this long for the camera to turn back to him
+# Looking about, and looking properly
+DEFAULT_WANDER_MIN = 7.0  # a look somewhere else in the room about this often in active mode (camera page; 0: never)
+WANDER_SPREAD = 0.3       # ... give or take this share of it
+WANDER_QUIET_S = 45.0     # ... and only when she hasn't had a turn for this long
+WANDER_AWAY_DEG = 40.0    # ... somewhere at least this far from where it points
+MIDDLE = (0.3, 0.25, 0.7, 0.75)   # "the middle" for the close-up with a proper look (about 2.5x closer from the full stream)
+SECOND_LOOK_GAP_S = 60.0  # a second look after her eyes drifted: at most this often
+SECOND_LOOK_WAIT_S = 20.0 # ... once she's done talking and nobody else is, within this long
 
 # This camera's numbers (a Tapo C260; checked against the real one with measure()). Each can
 # be changed in SETTINGS_FILE under "tune".
@@ -151,6 +186,7 @@ TUNING = {
     "level_tilt": 0.0,         # the tilt (from the middle of its range) that looks straight ahead
     "pan_sign": -1.0,          # -1: the camera turns left when ONVIF says RIGHT (the C260 does)
     "tilt_sign": 1.0,          # -1: ... down when it says UP
+    "moved": 0.05,             # how much a picture must differ from one BEFORE_S earlier to count as movement (change())
 }
 SWEEP = (-150.0, -90.0, -30.0, 30.0, 90.0, 150.0)   # look around: these directions, 3 x 2
 
@@ -199,15 +235,39 @@ TOOL = {
 }
 
 LOOK_PROMPT = (
-    "(Not said by the user. Your eyes caught something: {why}. The picture is what's in front of "
-    "you now. {facing} If something in it interests you and isn't in the middle, turn to it first "
-    "(your eyes: turn, with at = its square), before you say anything. "
+    "(Not said by the user. A look of your own, because {why}.{glanced} {pictures}{turn_first} "
     "Don't describe it: anybody there sees it too. If it gives you something "
     "to say, say it in a sentence or two: a reaction, a question, a joke. If not, reply only "
     "[quiet].)")
+TURN_FIRST = (" If something in it interests you and isn't in the middle, turn to it first (your eyes: turn, "
+              "with at = its square), before you say anything.")   # (only when she had no glance first)
 GLANCE = ("That's a first glance. If what matters isn't in the middle, turn to it now (turn, with at = its "
           "square) and answer from that picture. Don't ask first.")
-LOOK_WHY = {"person": "the camera noticed somebody moving", "change": "the view changed a lot"}
+LOOK_WHY = {"person": "the camera noticed somebody moving", "change": "the view changed a lot",
+            "wander": "it's been quiet for a while and you looked about: the camera turned to {where}"}
+# The quiet glance before a look of her own (her, through claude_brain.ask_aside; never spoken)
+GLANCE_TOOL = {
+    "name": "glance",
+    "description": "Where in this picture you'd like to look properly, if anywhere.",
+    "input_schema": {
+        "type": "object",
+        "properties": {"at": {"type": "string", "description": (
+            "A square like C3: the camera turns to put it in the middle, and you get that view and a "
+            "closer picture of it before you say anything. 'here': what interests you is in the middle "
+            "already. 'nothing': nothing in it interests you, and you say nothing.")}},
+        "required": ["at"],
+    },
+}
+GLANCE_PROMPT = (
+    "(Not said by anybody, and nothing you answer here is spoken: a glance through your eyes, the "
+    "camera in Espen's living room, because {why}. {view}Letters along the top, numbers down the "
+    "side. Is there anything in this picture you'd like to look at properly? Answer with glance.)")
+SECOND_LOOK_PROMPT = (
+    "(Not said by the user. While you talked, your eyes turned to {where}: it's in the middle of your "
+    "view now. {pictures} If it gives you something to add to what you said, say it in a sentence "
+    "or two. If not, reply only [quiet].)")
+BEFORE_WORDS = (f"The first two pictures are smaller ones from {BEFORE_S[0]:g} and {BEFORE_S[1]:g} seconds "
+                "before the one with the grid.")
 CLOSED = "Your eyes are closed: Espen has the camera switched off."
 
 
@@ -541,6 +601,11 @@ class Feed:
             return self.frames[-1]
         return None
 
+    def near(self, when: float, within: float = 0.6) -> Frame | None:
+        """The kept picture closest to `when` (time.monotonic()), if one is that close."""
+        best = min(self.frames, key=lambda f: abs(f.at - when), default=None)
+        return best if best is not None and abs(best.at - when) <= within else None
+
     async def next_after(self, when: float, timeout: float = FIRST_FRAME_S) -> Frame | None:
         """The first picture that arrives after `when` (time.monotonic())."""
         until = time.monotonic() + timeout
@@ -668,6 +733,7 @@ class Turning:
         self._tried = -1e9
         self.walls: list[list[float]] = []   # (Eyes's own list: directions it never stops facing)
         self.last_wall: tuple[float, float] | None = None   # the wall that stopped its last turn short
+        self.moved_at = -1e9   # when its last turn ended (time.monotonic()): pictures before then show another view
 
     @property
     def known(self) -> bool:
@@ -770,6 +836,7 @@ class Turning:
             await asyncio.sleep(0.3)
         await self.refresh()
         await asyncio.sleep(t["lag_s"] + t["settle_s"])
+        self.moved_at = time.monotonic()
 
     async def _ptz(self, **data) -> None:
         if not self.entity:
@@ -827,6 +894,7 @@ class Turning:
         if self.known:
             self.pan, self.tilt = self.pan + pan, self.tilt + tilt
         await asyncio.sleep(t["settle_s"])
+        self.moved_at = time.monotonic()
         return pan, tilt
 
     async def to(self, pan: float, tilt: float, walls: bool = True) -> None:
@@ -866,7 +934,18 @@ class Eyes:
         self.turning = Turning(self.entity, self.tune, self.cam) if (self.entity or self.cam) else None
         if self.turning is not None:
             self.turning.walls = self.walls
-        self.on_look: Callable[[str, bytes], Awaitable[str]] | None = None
+        self.keep_in_view = bool(self.settings.get("keep_in_view", True))   # (camera page)
+        try:
+            self.wander_min = max(0.0, float(self.settings.get("wander_minutes", DEFAULT_WANDER_MIN)))
+        except (TypeError, ValueError):
+            self.wander_min = DEFAULT_WANDER_MIN
+        seen = self.settings.get("person_seen")
+        self.person_seen: list[float] | None = (   # where it pointed (pan, raw tilt) when it last noticed somebody ...
+            [float(seen[0]), float(seen[1])] if isinstance(seen, list) and len(seen) == 2 else None)
+        self.person_seen_at = float(self.settings.get("person_seen_at") or 0)   # ... and when (time.time())
+        self.on_look: Callable[[str, list[bytes]], Awaitable[str]] | None = None
+        self.on_glance: Callable[[str, bytes], Awaitable[str | None]] | None = None
+        self._ready: Callable[[], Awaitable[bool]] | None = None
         self._active: Callable[[], bool] = lambda: False
         self._free: Callable[[], bool] = lambda: False
         self._switch_state, self._switch_read = "unknown", 0.0
@@ -887,17 +966,29 @@ class Eyes:
         self._given_at = 0.0             # ... and the time of the last whole picture she was given
         self._gaze: asyncio.Task | None = None   # the camera following a close look (or drifting), while it does
         self._gaze_wait = SETTLE_WAIT_S  # how long her next turn waits for that
+        self._gaze_why = "to what you looked at last"   # where it's turning, for her turn while it is
         self._drifted_at = -1e9          # when her eyes last drifted
         self.watching = False            # on the TV for watching a film together (film())
+        self._chose_at = -1e9            # when she last turned it herself (her eyes tool)
+        self._back_due = 0.0             # when it should turn back to where somebody was last noticed (0: it shouldn't)
+        self._wander_at = 0.0            # when she next looks about (0: not set yet)
+        self._looked_at: dict[str, float] = {}   # her places: when she last looked at each (looking about)
+        self._second_at = -1e9           # her last second look after her eyes drifted
 
     # ----- setup -----
 
     def connect(self, *, active: Callable[[], bool], free: Callable[[], bool],
-                on_look: Callable[[str, bytes], Awaitable[str]]) -> None:
+                on_look: Callable[[str, list[bytes]], Awaitable[str]],
+                on_glance: Callable[[str, bytes], Awaitable[str | None]] | None = None,
+                ready: Callable[[], Awaitable[bool]] | None = None) -> None:
         """active(): active mode is on. free(): nobody's talking and nothing's being answered.
-        on_look(text, picture): async, she gets a turn of her own with the picture; returns
-        "ok…", "quiet" or why not (websocket_handler's _say_unprompted)."""
-        self._active, self._free, self.on_look = active, free, on_look
+        on_look(text, pictures): async, she gets a turn of her own with the pictures; returns
+        "ok…", "quiet" or why not (websocket_handler's _say_unprompted). on_glance(text,
+        picture): async, her quiet glance (GLANCE_TOOL's "at"), or None when there's none to
+        be had (then her look goes as before, with TURN_FIRST). ready(): async, whether she can
+        have a look of her own at all now (asked before the camera turns for one)."""
+        self._active, self._free, self.on_look, self.on_glance = active, free, on_look, on_glance
+        self._ready = ready
 
     async def start(self) -> None:
         if not self.configured:
@@ -1013,7 +1104,7 @@ class Eyes:
         now = time.monotonic()
         active = self._active()
         if active and not self._was_active:
-            self._opened_at = now
+            self._opened_at, self._wander_at, self._back_due = now, 0.0, 0.0
         self._was_active = active
         wanted = (active or now < self._until or self.watching) and await self.switch_on()
         if wanted:
@@ -1023,6 +1114,7 @@ class Eyes:
                 logger.info("👁️ her eyes are open" + (" (active mode)" if active else ""))
             if active and not self.watching:
                 await self._maybe_look(now)
+                self._maybe_back(now)
         elif self.feed.running or self.feed.wanted:
             await self.feed.stop()
             self._seen, self._big = None, 0
@@ -1033,46 +1125,283 @@ class Eyes:
 
     async def _maybe_look(self, now: float) -> None:
         """Between turns in active mode: something happened in view, and she hasn't had the
-        view for the gap → a turn of her own."""
+        view for the gap → a look of her own. Nothing happening, and quiet for a while → now
+        and then a look somewhere else in the room (_wander)."""
         frame = self.feed.latest()
         if frame is None:
             return
         score = change(frame.thumb, self._seen.thumb if self._seen else None)
         self._big = self._big + 1 if score > BIG else 0
-        appeared = False
         if self.person and now - self._person_read >= PERSON_EVERY_S:
             state, self._person_read = await self._state(self.person), now
             if state == "on" and self._person_on is False:
                 self._person_at = now
             self._person_on = state == "on" if state in ("on", "off") else self._person_on
+        if self._person_on:
+            self._note_person(now)
         appeared = now - self._person_at <= PERSON_KEEP_S
         why = "person" if appeared else "change" if self._big >= BIG_FRAMES else ""
-        if (not why or score < SAME or self._looking or self.on_look is None or self._lock.locked()
-                or now - self._opened_at < FIRST_LOOK_S or now - self._seen_at < self.gap_s or not self._free()):
+        if (self._looking or self.on_look is None or self._lock.locked() or self._turning_now()
+                or now - self._opened_at < FIRST_LOOK_S or not self._free()):
+            return
+        if why and score >= SAME and now - self._seen_at >= self.gap_s:
+            look = self._look_of_her_own(frame, why)
+        elif self._wander_due(now):
+            look = self._wander()
+        else:
             return
         self._looking = True
-        asyncio.create_task(self._look_of_her_own(frame, why))
+        if self._ready is not None and not await self._ready():   # (her direct brain is off: nobody to look)
+            look.close()
+            self._looking = False
+            self._seen_at = now - self.gap_s + 30   # (try again in half a minute at the soonest)
+            self._wander_at = max(self._wander_at, now + 60)
+            return
+        asyncio.create_task(look)
 
-    async def _look_of_her_own(self, frame: Frame, why: str) -> None:
+    async def _look_of_her_own(self, frame: Frame, why: str, where: str = "") -> None:
+        """A quiet glance first (_glance). Nothing caught her eye: that's all. Something off the
+        middle: the camera turns to put it in the middle. Then her turn, with the view (and a
+        close-up of its middle when she glanced), to say something or nothing. No glance to be
+        had: her turn with this picture, as before, and she may turn first (TURN_FIRST)."""
+        why_text = LOOK_WHY[why].format(where=where or "somewhere else")
+        result, glanced, turned_away = "failed", "", why == "wander"
         try:
-            text = LOOK_PROMPT.format(why=LOOK_WHY[why], facing=self.facing())
-            self._look_picture = await asyncio.to_thread(with_grid, frame.jpeg)
+            at = await self._glance(frame, why_text)
+            if at == "nothing":
+                result = "nothing caught her eye"
+                self._saw(frame)
+                self._big, self._person_at = 0, -1e9
+                return
+            if at not in (None, "here"):
+                if await self._centre_on(at):
+                    turned_away = True
+                    glanced = f" At a glance you wanted a proper look at {at.upper()}, so the camera turned to put it in the middle."
+                    frame = self.feed.latest() or await self.feed.next_after(time.monotonic()) or frame
+                else:
+                    glanced = f" At a glance you wanted a proper look at {at.upper()}, in the middle already."
+            elif at == "here":
+                glanced = " At a glance you wanted a proper look at the middle."
+            pictures, said = await self._look_pictures(frame, close=at is not None)
+            text = LOOK_PROMPT.format(why=why_text, glanced=glanced, pictures=said,
+                                      turn_first="" if at is not None else TURN_FIRST)
             self._given(frame)
-            result = await self.on_look(text, self._look_picture)
+            result = await self.on_look(text, pictures)
         except Exception as e:
             logger.warning(f"👁️ her look failed: {e!r}")
             result = "failed"
         finally:
             self._looking = False
+            if turned_away:
+                self._back_due = time.monotonic() + BACK_AFTER_S
+            logger.info(f"👁️ a look of her own ({why}): {result}")
         if result.startswith("ok") or result == "quiet":
             self._saw(frame)
             self._big, self._person_at = 0, -1e9
             if self._given_at <= frame.at:   # (else she turned and has a newer picture, shown already)
                 from app.cameras import CAMERAS   # (late: cameras is heavier, and not needed before)
                 await CAMERAS.note_seen("webcam", [frame.jpeg])
-        else:
+        elif result != "nothing caught her eye":
             self._seen_at = time.monotonic() - self.gap_s + 30   # (busy: try again in half a minute at the soonest)
-        logger.info(f"👁️ a look of her own ({why}): {result}")
+
+    async def _glance(self, frame: Frame, why: str) -> str | None:
+        """Her quiet glance (on_glance): "nothing", "here" (the middle), a square, or None when
+        there's no glance to be had."""
+        if self.on_glance is None:
+            return None
+        view = " ".join(filter(None, [self.facing(), self.in_view()]))
+        text = GLANCE_PROMPT.format(why=why, view=view + " " if view else "")
+        try:
+            at = await asyncio.wait_for(self.on_glance(text, await asyncio.to_thread(with_grid, frame.jpeg)), 90)
+        except Exception as e:
+            logger.warning(f"👁️ her glance failed: {e!r}")
+            return None
+        if at is None:
+            return None
+        at = str(at).strip()
+        if at.lower() in ("", "nothing", "none", "no"):
+            return "nothing"
+        if area(at) is None or at.lower() in ("here", "middle"):
+            return "here"
+        return at
+
+    async def _centre_on(self, at: str) -> bool:
+        """The camera turns to put that square of the picture she glanced at in the middle.
+        True when it turned."""
+        turning, t, box = self.turning, self.tune, area(at)
+        if turning is None or not turning.by_camera or not turning.known or self.watching or box is None:
+            return False
+        off = ((box[0] + box[2]) / 2 - 0.5, 0.5 - (box[1] + box[3]) / 2)
+        if max(map(abs, off)) <= CENTRE_OFF:
+            return False
+        pan, tilt = turning.room(off[0] * t["h_fov"], off[1] * t["v_fov"])
+        if abs(pan) < 2 and abs(tilt) < 2:
+            return False
+        await self._centre(pan, tilt)
+        return True
+
+    async def _look_pictures(self, frame: Frame, close: bool) -> tuple[list[bytes], str]:
+        """The pictures for a look of her own, and what they are: the two from before it when
+        something's moving, the view with the grid, and (close) a close-up of its middle."""
+        before = await asyncio.to_thread(self._before, frame)
+        self._look_picture = await asyncio.to_thread(with_grid, frame.jpeg)
+        pictures, said = before + [self._look_picture], []
+        if before:
+            said.append(BEFORE_WORDS)
+        said.append("The picture with the grid is what's in front of you now.")
+        said += [self.facing(), self.in_view()]
+        if close:
+            full = await full_picture(self.full_url)
+            if full is not None:
+                jpeg, times = await asyncio.to_thread(close_up, full, MIDDLE)
+                pictures.append(jpeg)
+                said.append(f"The last picture is a close-up of its middle, about {times:.0f}x closer.")
+        return pictures, " ".join(filter(None, said))
+
+    def _before(self, frame: Frame) -> list[bytes]:
+        """Two smaller pictures from BEFORE_S seconds before this one, when something in it is
+        moving and the camera hasn't turned since. Else none."""
+        moved_at = self.turning.moved_at if self.turning is not None else -1e9
+        earlier = [self.feed.near(frame.at - s) for s in BEFORE_S]
+        if any(old is None or old.at <= moved_at for old in earlier) or self._lock.locked() or self._turning_now():
+            return []
+        score = max(change(frame.thumb, old.thumb) for old in earlier)
+        if score < self.tune["moved"]:
+            return []
+        logger.info(f"👁️ moving in view ({score:.2f}): the two pictures before it go with it")
+        return [_scaled(old.jpeg, BEFORE_WIDTH) for old in earlier]
+
+    def _turning_now(self) -> bool:
+        return self._gaze is not None and not self._gaze.done()
+
+    # ----- looking about, and keeping Espen in view -----
+
+    def _wander_due(self, now: float) -> bool:
+        turning = self.turning
+        if self.wander_min <= 0 or turning is None or not turning.by_camera or not turning.known:
+            return False
+        if not self._wander_at:
+            self._wander_at = now + self._wander_gap()
+            return False
+        return now >= self._wander_at and now - self._seen_at >= WANDER_QUIET_S
+
+    def _wander_gap(self) -> float:
+        return self.wander_min * 60 * random.uniform(1 - WANDER_SPREAD, 1 + WANDER_SPREAD)
+
+    def _wander_target(self) -> tuple[str, float, float] | None:
+        """Where to look about: of her places away from where it points (not in a wall), the
+        one she looked at longest ago; without any, somewhere in the open part of the room.
+        (name or "", pan, raw tilt)."""
+        turning, level = self.turning, self.tune["level_tilt"]
+        limit = turning._limits()[0]
+        places = [(self._looked_at.get(name, 0.0), random.random(), name, at[0], at[1] + level)
+                  for name, at in self.views.items()
+                  if abs(at[0] - turning.pan) >= WANDER_AWAY_DEG and abs(at[0]) <= limit
+                  and wall_at(at[0], self.walls) is None]
+        if places:
+            _, _, name, pan, tilt = min(places)
+            return name, pan, tilt
+        open_ = [pan for pan in sweep(self.walls, limit) if abs(pan - turning.pan) >= WANDER_AWAY_DEG]
+        return ("", random.choice(open_), level) if open_ else None
+
+    async def _wander(self) -> None:
+        """A look somewhere else in the room, now and then when it's quiet."""
+        self._wander_at = time.monotonic() + self._wander_gap()
+        target = self._wander_target()
+        if target is None:
+            self._looking = False
+            return
+        name, pan, tilt = target
+        if not await self._turn_to(pan, tilt, f"to look about ({name or direction(pan, 0)})"):
+            self._looking = False
+            return
+        frame = self.feed.latest()
+        if frame is None or frame.at <= self.turning.moved_at:
+            frame = await self.feed.next_after(time.monotonic())
+        if frame is None:
+            self._looking = False
+            return
+        if name:
+            self._looked_at[name] = time.monotonic()
+        await self._look_of_her_own(frame, "wander", name or direction(pan, tilt - self.tune["level_tilt"]))
+
+    async def _turn_to(self, pan: float, tilt: float, why: str) -> bool:
+        """Turns the camera to (pan, raw tilt) for a look about or back to Espen. True when it did."""
+        try:
+            async with self._lock:
+                start = (self.turning.pan, self.turning.tilt)
+                await self.turning.to(pan, tilt)
+                moved = (self.turning.pan - start[0], self.turning.tilt - start[1])
+                self._moves.append((time.monotonic(), moved[0], moved[1]))
+                frame = await self.feed.next_after(time.monotonic())
+                if frame is not None:
+                    self._seen, self._big = frame, 0   # (its own turn isn't something happening in view)
+                logger.info(f"👁️ the camera turns {why} ({turned_words(*moved)})")
+                return True
+        except Exception as e:
+            logger.warning(f"👁️ the camera couldn't turn {why}: {onvif_ptz.redact(str(e))}")
+            return False
+
+    def _note_person(self, now: float) -> None:
+        """The person sensor notices somebody: where the camera points is where somebody is,
+        once it has been still a moment."""
+        turning = self.turning
+        if (turning is None or not turning.known or self.watching or self._lock.locked() or self._turning_now()
+                or now - turning.moved_at < SEEN_STILL_S):
+            return
+        here = [round(turning.pan, 1), round(turning.tilt, 1)]
+        self.person_seen_at = time.time()
+        if self.person_seen is None or max(abs(a - b) for a, b in zip(here, self.person_seen)) >= 2:
+            self.person_seen = here
+            self.settings["person_seen"], self.settings["person_seen_at"] = here, round(self.person_seen_at)
+            self._save()
+
+    def _back_ok(self, now: float) -> bool:
+        """Whether the camera should turn back to where somebody was last noticed: it can, it's
+        wanted, nobody is noticed now, it points well away from there, and she hasn't just
+        turned it somewhere herself."""
+        turning, seen = self.turning, self.person_seen
+        return (self.keep_in_view and seen is not None and turning is not None and turning.by_camera
+                and turning.known and not self.watching and self.feed.running and self._switch_state == "on"
+                and not self._person_on and not self._lock.locked() and not self._turning_now() and not self._looking
+                and now - self._chose_at >= HOLD_S
+                and max(abs(turning.pan - seen[0]), abs(turning.tilt - seen[1])) > BACK_MIN_DEG)
+
+    def _turn_back(self, why: str) -> None:
+        self._back_due = 0.0
+        self._gaze = asyncio.create_task(self._turn_to(*self.person_seen, f"back to where somebody was last noticed ({why})"))
+        self._gaze_wait, self._gaze_why = BACK_WAIT_S, "back to where somebody was last noticed"
+
+    def he_talks(self) -> None:
+        """Espen began talking (active mode): when the camera sees nobody and points away from
+        where somebody was last noticed, it turns back there now, so her picture has him in it."""
+        if self._active() and self._back_ok(time.monotonic()):
+            self._turn_back("he talks")
+
+    def _maybe_back(self, now: float) -> None:
+        """After a look of her own somewhere else: back to where somebody was last noticed."""
+        if not self._back_due or now < self._back_due:
+            return
+        if self._looking or self._lock.locked() or self._turning_now() or not self._free():
+            return   # (later, when it's quiet)
+        self._back_due = 0.0
+        if self._back_ok(now):
+            self._turn_back("after her look")
+
+    def last_noticed(self) -> str:
+        """Where somebody was last noticed, when that's out of view now: for her pictures."""
+        turning, seen = self.turning, self.person_seen
+        if (seen is None or turning is None or not turning.known or self._person_on
+                or abs(turning.pan - seen[0]) <= self.tune["h_fov"] / 2):
+            return ""
+        level = self.tune["level_tilt"]
+        near = min(self.views.items(), key=lambda kv: abs(kv[1][0] - seen[0]), default=None)
+        where = (near[0] if near and abs(near[1][0] - seen[0]) <= NEAR_VIEW_DEG
+                 else direction(seen[0], seen[1] - level))
+        minutes = (time.time() - self.person_seen_at) / 60 if self.person_seen_at else None
+        ago = ("" if minutes is None else ", just now" if minutes < 1 else f", {minutes:.0f} min ago" if minutes < 90
+               else f", {minutes / 60:.0f} h ago")
+        return f"The camera last noticed somebody at {where}{ago}."
 
     def _saw(self, frame: Frame | None) -> None:
         if (frame is not None and (not self._moves or frame.at >= self._moves[-1][0])
@@ -1117,21 +1446,26 @@ class Eyes:
             if self._closed_told or self._switch_state != "off":   # (not read yet, or unreadable: nothing to say)
                 return "", [], None
             return f"({CLOSED})", [], ("closed",)
-        if self._gaze is not None and not self._gaze.done():
-            return "(Your eyes: the camera is still turning to what you looked at last.)", [], None
+        if self._turning_now():
+            return f"(Your eyes: the camera is still turning {self._gaze_why}.)", [], None
         frame = self.feed.latest()
         if frame is None:
             return "", [], None
+        before = self._before(frame)   # (something moving: the two pictures before it, too)
         followed = self._since_given() != (0.0, 0.0)   # (the camera has turned since her last picture)
-        if not fresh and not followed and self._seen is not None and change(frame.thumb, self._seen.thumb) < SAME:
+        if (not fresh and not followed and not before and self._seen is not None
+                and change(frame.thumb, self._seen.thumb) < SAME):
             return f"(Your eyes: nothing has changed in front of you since your last picture. {self.facing()})", [], ("same",)
         places = self.in_view()
-        text = (f"(Your eyes, now: {self.facing()}{' ' + places if places else ''} Letters along the top, numbers "
-                "down the side, for pointing ([eyes C3] in your reply turns the camera there while you talk).")
+        text = " ".join(filter(None, [
+            "(Your eyes, now:", self.facing(), places, self.last_noticed(),
+            BEFORE_WORDS if before else "",
+            "Letters along the top, numbers down the side, for pointing ([eyes C3] in your reply turns the camera "
+            "there while you talk)."]))
         if fresh and (self.views or self.walls):
             text += " " + (self.walls_text() if places else self.views_text())
         self._given(frame)
-        return text + ")", [with_grid(frame.jpeg)], ("seen", frame)
+        return text + ")", before + [with_grid(frame.jpeg)], ("seen", frame)
 
     def told(self, mark: tuple | None) -> None:
         """Her turn with for_turn()'s part went through."""
@@ -1189,6 +1523,8 @@ class Eyes:
                         "and zoom.", [])
         async with self._lock:
             self._until = time.monotonic() + LINGER_S
+            if do in ("turn", "look_around"):
+                self._chose_at, self._back_due = time.monotonic(), 0.0   # (hers: not undone by keeping Espen in view)
             try:
                 return await self._use(do, arguments)
             except (onvif_ptz.OnvifError, RuntimeError, aiohttp.ClientError, asyncio.TimeoutError) as e:
@@ -1271,6 +1607,7 @@ class Eyes:
         if abs(pan) < 2 and abs(tilt) < 2:
             return note
         self._gaze, self._gaze_wait = asyncio.create_task(self._centre(pan, tilt)), SETTLE_WAIT_S
+        self._gaze_why = "to what you looked at last"
         return (f" The camera is turning {turned_words(pan, tilt)} to put it in the middle of your view.{note} "
                 "Squares you name still mean your last whole picture until you get a new one.")
 
@@ -1293,9 +1630,48 @@ class Eyes:
                 self._gaze = asyncio.create_task(self._centre(pan, tilt))
         if self._gaze is None or self._gaze.done():   # (in the middle already, or as far as it goes)
             return False
-        self._gaze_wait, self._drifted_at = DRIFT_WAIT_S, now
-        logger.info(f"👁️ her eyes drift to {where.upper() if box is not None else view}")
+        self._gaze_wait, self._drifted_at, self._chose_at = DRIFT_WAIT_S, now, now
+        self._gaze_why = "to what you looked at last"
+        label = where.upper() if box is not None else view
+        logger.info(f"👁️ her eyes drift to {label}")
+        if self._active() and self.on_look is not None and now - self._second_at >= SECOND_LOOK_GAP_S:
+            self._second_at = now
+            asyncio.create_task(self._second_look(self._gaze, label))
         return True
+
+    async def _second_look(self, gaze: asyncio.Task, where: str) -> None:
+        """After her eyes drifted while she talked: once the camera is there and she's done (and
+        nobody else is talking), a turn of her own with that view and a close-up of its middle,
+        to add something or nothing."""
+        try:
+            await asyncio.wait_for(asyncio.shield(gaze), SETTLE_WAIT_S + 5)
+        except (asyncio.TimeoutError, Exception):
+            return
+        until = time.monotonic() + SECOND_LOOK_WAIT_S
+        await asyncio.sleep(1.0)   # (her reply is still being spoken when the camera gets there, usually)
+        while not self._free() or self._looking or self._lock.locked() or self._turning_now():
+            if time.monotonic() > until or not self._active():
+                logger.info("👁️ no second look: she or he went on talking")
+                return
+            await asyncio.sleep(0.5)
+        if self._given_at > self._drifted_at:   # (a turn of hers came meanwhile, with that view)
+            return
+        frame = self.feed.latest()
+        if frame is None:
+            return
+        self._looking = True
+        try:
+            pictures, said = await self._look_pictures(frame, close=True)
+            self._given(frame)
+            result = await self.on_look(SECOND_LOOK_PROMPT.format(where=where, pictures=said), pictures)
+        except Exception as e:
+            logger.warning(f"👁️ her second look failed: {e!r}")
+            result = "failed"
+        finally:
+            self._looking = False
+        if result.startswith("ok") or result == "quiet":
+            self._saw(frame)
+        logger.info(f"👁️ a second look at {where}: {result}")
 
     async def _centre(self, pan: float, tilt: float) -> None:
         try:
@@ -1435,6 +1811,7 @@ class Eyes:
             return {"ok": False, "message": f"The room camera is switched off ({self.switch})."}
         async with self._lock:
             self._until = time.monotonic() + LINGER_S
+            self._chose_at, self._back_due = time.monotonic(), 0.0   # (Espen's: not undone by keeping him in view)
             try:
                 await self.turning.refresh()
                 moved = await self.turning.by(pan, tilt, walls=False)
@@ -1559,17 +1936,44 @@ class Eyes:
                 "places": [{"name": name, "pan": at[0], "tilt": at[1], "words": direction(*at)}
                            for name, at in sorted(self.views.items(), key=lambda kv: kv[1][0])],
                 "walls": self.walls, "watching": self.watching,
+                "keep_in_view": self.keep_in_view, "wander_minutes": self.wander_min,
                 "aside": {"at": aside.get("at"), "places": len(aside.get("views") or {}),
                           "walls": len(aside.get("walls") or [])} if aside else None}
+
+    def _page_settings(self, body: dict) -> tuple[bool, str]:
+        """Keeping Espen in view, and how often she looks about (the camera page)."""
+        said = []
+        if "keep_in_view" in body:
+            self.keep_in_view = self.settings["keep_in_view"] = bool(body["keep_in_view"])
+            if not self.keep_in_view:
+                self._back_due = 0.0
+            said.append("The camera turns back to where it last noticed somebody when you talk." if self.keep_in_view
+                        else "The camera stays where it points when you talk.")
+        if "wander_minutes" in body:
+            try:
+                minutes = float(body["wander_minutes"])
+            except (TypeError, ValueError):
+                return False, "Say how many minutes between her looks about (0: never)."
+            self.wander_min = self.settings["wander_minutes"] = min(max(minutes, 0.0), 120.0)
+            self._wander_at = 0.0   # (counted afresh)
+            said.append(f"She looks about every {self.wander_min:g} minutes or so in active mode." if self.wander_min
+                        else "She doesn't look about on her own.")
+        if not said:
+            return False, "Nothing to change."
+        self._save()
+        logger.info(f"👁️ eyes settings: keep in view {self.keep_in_view}, look about every {self.wander_min:g} min")
+        return True, " ".join(said)
 
     async def from_page(self, body: dict) -> tuple[bool, str]:
         """The camera page changes her places and walls. body: {do: save, name} (where it points
         now) | {do: delete, name} | {do: wall, from, to} | {do: delete_wall, index} |
         {do: turn_to, pan} | {do: realign, name} (it faces that place now) | {do: moved} |
-        {do: bring_back}."""
+        {do: bring_back} | {do: settings, keep_in_view?, wander_minutes?}."""
         do, turning = str(body.get("do") or ""), self.turning
         if turning is None:
             return False, "The room camera can't turn, so it has no places."
+        if do == "settings":
+            return self._page_settings(body)
         if do in ("save", "realign", "turn_to") and self.watching:
             return False, "You're watching the TV together: the camera stays on the TV until you stop."
         if do == "delete":
@@ -1616,6 +2020,7 @@ class Eyes:
                     await turning.calibrate()
                 if do == "turn_to":
                     self._until = time.monotonic() + LINGER_S
+                    self._chose_at, self._back_due = time.monotonic(), 0.0
                     await turning.to(float(body.get("pan") or 0), turning.tilt, walls=False)
                     return True, f"Facing {direction(turning.pan, turning.tilt - self.tune['level_tilt'])}."
             except (onvif_ptz.OnvifError, RuntimeError, aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
