@@ -51,6 +51,10 @@ look around, saved views; the room webcam then leaves look_through_camera), and 
 mode each of her turns comes with what's in front of her, or a line saying nothing has
 changed. Her diary request never does.
 
+He can write to her too (chat.py, kind "typed"): the same conversation and memories, but
+her answer goes to the chat page. People write with longer breaks than they talk, so a
+conversation he types in stays open, and cached, for about an hour after his last message.
+
 Her replies are streamed: each piece of text goes to her voice as Claude writes it
 (Brains.ask(on_text=...), spoken through ha_agent.StreamedReply), so she starts talking
 at her first sentence, and what she says before using a tool ("let me look") is said
@@ -101,6 +105,8 @@ MAX_ROUNDS = 10          # model calls in one turn, tool use in between (as Home
 PICTURE_TURNS = 3        # her turns a look's pictures stay in the conversation at least ...
 PICTURE_BATCH = 6        # ... before old ones go, all together, once the oldest has stayed this many more
 REQUEST_TIMEOUT_S = 30   # an answer later than this is no use to a voice; her agent takes over
+TYPED_IDLE_S = 55 * 60   # a conversation he types in stays open this long after his last message
+                         # (just under the hour its cache lasts, so her diary request still uses it)
 USER_NAME = "Supervisor"   # who Home Assistant sees asking (the add-on's token), for {{ user_name }}
 
 # Home Assistant's own values for agent settings that were never changed
@@ -144,7 +150,7 @@ CAMERA_TOOL = {
     "name": CAMERA_TOOL_NAME,
     "description": (
         "Look through a camera. You see the picture yourself. camera: 'phone' for Espen's phone "
-        "(while he has the Lola camera page open in the Home Assistant app, or a photo he just "
+        "(while he has your camera page open in the Home Assistant app, or a photo he just "
         "sent you): what he's holding up or pointing at when it isn't on his PC screen; 'webcam' "
         "for the room webcam (only while he has it switched on)."),
     "input_schema": {
@@ -158,7 +164,7 @@ PHONE_TOOL = {
     "name": CAMERA_TOOL_NAME,
     "description": (
         "Look through Espen's phone camera. You see the picture yourself. It works while he has "
-        "the Lola camera page open in the Home Assistant app, or when he's just sent you a photo: "
+        "your camera page open in the Home Assistant app, or when he's just sent you a photo: "
         "for what he's holding up or pointing at when it isn't on his PC screen or in view of "
         "your eyes. (The room camera is your eyes tool.)"),
     "input_schema": {
@@ -445,8 +451,18 @@ class ClaudeBrain(HAConversationAgent):
         self._turns = 0
         self._tools_key: str | None = None   # her tools as last sent in this conversation
         self._view_blocks: list[dict] | None = None   # where her last whole view from her eyes is
+        self._typed_at: float | None = None   # when he last wrote to her (chat.py)
 
     # ----- one turn -----
+
+    async def ask(self, text: str, context: str, situation: str = "", kind: str = "speech", aside: str = "",
+                  where: str = "") -> str:
+        if kind == "typed":
+            self._typed_at = time.monotonic()
+        return await super().ask(text, context, situation, kind=kind, aside=aside, where=where)
+
+    def _typed_lately(self) -> bool:
+        return self._typed_at is not None and time.monotonic() - self._typed_at < TYPED_IDLE_S
 
     async def _send(self, text: str, conversation: str | None) -> dict:
         self.acted = self.spoke = False
@@ -546,8 +562,9 @@ class ClaudeBrain(HAConversationAgent):
         if "cache_control" in request:
             # Her prompt and tools are cached on their own as well, so a change further on in
             # the conversation (old pictures taken out) still reuses them. While they watch a
-            # film, turns come minutes apart: an hour then (both alike, as the API wants).
-            cache = {"type": "ephemeral", "ttl": "1h"} if WATCH.on else {"type": "ephemeral"}
+            # film, or he writes to her, turns come minutes apart: an hour then (both alike, as the
+            # API wants).
+            cache = {"type": "ephemeral", "ttl": "1h"} if WATCH.on or self._typed_lately() else {"type": "ephemeral"}
             request["cache_control"] = cache
             if self._system:
                 request["system"] = [{"type": "text", "text": self._system, "cache_control": dict(cache)}]
@@ -700,8 +717,9 @@ class ClaudeBrain(HAConversationAgent):
             return reply
 
     def _idle_s(self) -> float:
-        """While they watch a film (and early in a break), her conversation stays open between remarks."""
-        return WATCH.conversation_idle_s() or super()._idle_s()
+        """While they watch a film (and early in a break), or he writes to her, her conversation
+        stays open between turns."""
+        return max(WATCH.conversation_idle_s() or super()._idle_s(), TYPED_IDLE_S if self._typed_lately() else 0)
 
     def _forget_old_pictures(self) -> None:
         """Old pictures make way for a note, all together, once the oldest has stayed
@@ -984,11 +1002,14 @@ class Brains:
         return self._last.conversation
 
     async def ask(self, text: str, context: str, situation: str = "", kind: str = "speech", aside: str = "",
-                  on_text: Callable[[str], Awaitable[None]] | None = None, images: list[bytes] | None = None) -> str:
+                  on_text: Callable[[str], Awaitable[None]] | None = None, images: list[bytes] | None = None,
+                  where: str = "", eyes: bool = True) -> str:
         """on_text: gets each piece of her reply as it's written, to be spoken at once (only
         the direct brain streams; her agent's reply comes back whole, for the caller to speak).
         images: JPEGs she's shown with the words. Only the direct brain can see them, so then
         there's no falling back to her agent (it raises instead).
+        where: see HAConversationAgent.ask. eyes: whether the turn may bring what's in front of
+        her eyes (in active mode).
         Returns all she said."""
         direct = await DIRECT.wanted()
         if images and not direct:
@@ -996,9 +1017,9 @@ class Brains:
         if direct:
             self.direct.acted = self.direct.spoke = False
             token, shown = _ON_TEXT.set(on_text), _SHOWN.set(tuple(images or ()))
-            eyes = _EYES_TURN.set(True)
+            looking = _EYES_TURN.set(eyes)
             try:
-                reply = await self.direct.ask(text, context, situation, kind=kind, aside=aside)
+                reply = await self.direct.ask(text, context, situation, kind=kind, aside=aside, where=where)
                 self._last = self.direct
                 return reply
             except asyncio.CancelledError:
@@ -1014,6 +1035,6 @@ class Brains:
             finally:
                 _ON_TEXT.reset(token)
                 _SHOWN.reset(shown)
-                _EYES_TURN.reset(eyes)
+                _EYES_TURN.reset(looking)
         self._last = self.agent
-        return await self.agent.ask(text, context, situation, kind=kind, aside=aside)
+        return await self.agent.ask(text, context, situation, kind=kind, aside=aside, where=where)

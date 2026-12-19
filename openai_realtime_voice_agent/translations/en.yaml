@@ -287,7 +287,7 @@ configuration:
     name: "👥 Persona · Camera: webcam switch"
     description: >-
       input_boolean that lets her look through the webcam while it is on
-      (also on the "Lola camera" page). Empty = input_boolean.lola_webcam.
+      (also in "Lola" → Camera). Empty = input_boolean.lola_webcam.
   lola_eyes_rtsp:
     name: "👥 Persona · Eyes: camera stream"
     description: >-
@@ -324,7 +324,7 @@ configuration:
     description: >-
       Only devices you've let in can use Lola's page, and only your voice
       device can use the voice link. New devices show a code: let them in
-      from "Lola camera" in Home Assistant. Turning this off opens both to
+      from "Lola" → Camera in Home Assistant. Turning this off opens both to
       everything on your network. Empty = on.
   main_persona_enabled:
     name: "👥 Persona · Main persona in use"

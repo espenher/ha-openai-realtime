@@ -395,7 +395,7 @@ class WatchMode:
             return False, "Watching needs her direct brain (input_boolean.lola_direct_brain), and it's off."
         if source == "room":
             if self.settings["room_view"] is None and ROOM_TV.eyes.turning is not None:
-                return False, ("The room camera doesn't know where the TV is yet. On the camera page (Lola camera), "
+                return False, ("The room camera doesn't know where the TV is yet. On the camera page (Lola → Camera), "
                                "under Watch together, turn it to the TV and set the TV's corners.")
             problem = await ROOM_TV.start(self)
             if problem:
@@ -960,7 +960,7 @@ class WatchMode:
                 turn = json.loads(row)
             except ValueError:
                 continue
-            if not isinstance(turn, dict) or turn.get("kind") not in ("speech", "watch"):
+            if not isinstance(turn, dict) or turn.get("kind") not in ("speech", "typed", "watch"):
                 continue
             at = memory._parse(turn.get("at"))
             if at is None or not lo <= at <= hi:

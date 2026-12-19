@@ -1,0 +1,448 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Lola: chat</title>
+<!--
+  Writing with Lola: a tab of the add-on's panel in Home Assistant (app/chat.py; the other tab
+  is camera.html, and panel.js holds what both use). Addresses are relative (ingress).
+  - The add-on keeps the chat and tells every open page what's new (chat/ws): whole messages,
+    and her answer piece by piece while she writes it.
+  - A message he sends shows at once. Until the add-on has it, it lives here only (`unsent`):
+    if it didn't get through, it says so and can be sent again (same id, so never twice).
+  - Photos: picked, pasted or dropped on the page, made smaller here before they're sent.
+  - "I'm away from home": Lola is told so while it's on.
+  Words are only ever set as text, never as HTML.
+-->
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f3f3f6; --card: #ffffff; --text: #1d1d21; --muted: #6a6a74; --line: #e2e2e8;
+    --accent: #b0306a; --accent-text: #ffffff; --bad: #c62828;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #111215; --card: #1c1d21; --text: #ececf1; --muted: #9b9ba6; --line: #2d2e33;
+      --accent: #e0609a; --accent-text: #1a0b12; --bad: #ef6461;
+    }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  body { display: flex; flex-direction: column; height: 100dvh; }
+  button { appearance: none; font: inherit; font-weight: 600; color: var(--text); background: none; border: 0; cursor: pointer; }
+  button:focus-visible, a:focus-visible, input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  header, .composer { width: 100%; max-width: 760px; margin: 0 auto; padding-inline: 16px; }
+  header { display: flex; align-items: center; gap: 12px 20px; flex-wrap: wrap; padding-block: 12px; }
+  .tabs { display: flex; gap: 4px; padding: 4px; border-radius: 14px; background: var(--line); flex: 1 1 220px; }
+  .tabs a { flex: 1; text-align: center; padding: 8px 12px; border-radius: 10px; color: var(--muted); font-weight: 600; text-decoration: none; }
+  .tabs a[aria-current] { background: var(--card); color: var(--text); }
+  .away { display: flex; align-items: center; gap: 10px; font-size: 14px; color: var(--muted); cursor: pointer; }
+  .switch { position: relative; width: 44px; height: 26px; flex: none; }
+  .switch input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; }
+  .switch span { position: absolute; inset: 0; border-radius: 999px; background: var(--line); transition: background .2s; pointer-events: none; }
+  .switch span::after { content: ""; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%;
+    background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.3); transition: transform .2s; }
+  .switch input:checked + span { background: var(--accent); }
+  .switch input:checked + span::after { transform: translateX(18px); }
+
+  .offline { background: var(--bad); color: #fff; text-align: center; font-size: 14px; padding: 6px 16px; }
+
+  #scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable both-edges; }
+  #log { max-width: 760px; margin: 0 auto; padding: 4px 16px 16px; display: flex; flex-direction: column; gap: 4px; min-height: 100%; }
+  #log > :first-child { margin-top: auto; }   /* a short chat sits just above the text box */
+  .day { align-self: center; font-size: 13px; color: var(--muted); margin: 16px 0 8px; }
+  .msg { max-width: min(82%, 560px); display: flex; flex-direction: column; gap: 4px; align-self: flex-start; align-items: flex-start; margin-top: 2px; }
+  .msg.him { align-self: flex-end; align-items: flex-end; }
+  .msg.turns { margin-top: 12px; }   /* the other one speaks now */
+  .bubble { background: var(--card); border: 1px solid var(--line); border-radius: 18px 18px 18px 6px; padding: 9px 14px;
+    white-space: pre-wrap; overflow-wrap: anywhere; }
+  .him .bubble { background: var(--accent); border-color: var(--accent); color: var(--accent-text); border-radius: 18px 18px 6px 18px; }
+  .bubble a { color: inherit; }
+  .photos { display: flex; flex-wrap: wrap; gap: 6px; justify-content: inherit; }
+  .him .photos { justify-content: flex-end; }
+  .photos img { display: block; max-width: 100%; width: auto; max-height: 260px; min-width: 60px; min-height: 60px; border-radius: 14px; background: var(--line); }
+  .photos a { max-width: 100%; }
+  .under { font-size: 12.5px; color: var(--muted); padding-inline: 4px; display: flex; gap: 8px; flex-wrap: wrap; align-items: baseline; }
+  .him .under { justify-content: flex-end; }
+  .under .bad { color: var(--bad); }
+  .under button { color: var(--accent); padding: 2px 4px; font-size: 13px; }
+  .nothing { color: var(--muted); font-style: italic; }
+  .dots { display: inline-flex; gap: 5px; padding: 8px 2px; }
+  .dots i { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); animation: dot 1.2s infinite; }
+  .dots i:nth-child(2) { animation-delay: .15s; } .dots i:nth-child(3) { animation-delay: .3s; }
+  @keyframes dot { 0%, 60%, 100% { opacity: .3; } 30% { opacity: 1; } }
+  @media (prefers-reduced-motion: reduce) { .dots i { animation: none; opacity: .6; } }
+  .empty { margin: auto; text-align: center; color: var(--muted); max-width: 36ch; }
+  #earlier { align-self: center; color: var(--accent); padding: 10px 14px; font-size: 14px; }
+
+  .composer { padding-block: 8px calc(12px + env(safe-area-inset-bottom)); }
+  .box { display: flex; align-items: flex-end; gap: 4px; background: var(--card); border: 1px solid var(--line); border-radius: 22px; padding: 5px; }
+  .box:focus-within { border-color: var(--accent); }
+  textarea { flex: 1; min-width: 0; font: inherit; color: var(--text); background: none; border: 0; outline: 0; resize: none;
+    padding: 8px 6px; max-height: 200px; line-height: 1.5; }
+  textarea::placeholder { color: var(--muted); }
+  .round { width: 40px; height: 40px; flex: none; border-radius: 50%; display: grid; place-items: center; }
+  .round svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .add { color: var(--muted); position: relative; cursor: pointer; }
+  .add:hover { color: var(--text); }
+  .add input { position: absolute; inset: 0; opacity: 0; cursor: pointer; font-size: 0; }
+  .add:focus-within { outline: 2px solid var(--accent); }
+  .send { background: var(--accent); color: var(--accent-text); }
+  .send:disabled { opacity: .4; cursor: default; }
+  .picked { display: flex; gap: 8px; flex-wrap: wrap; padding: 0 4px 8px; }
+  .picked div { position: relative; }
+  .picked img { display: block; height: 72px; width: 72px; object-fit: cover; border-radius: 12px; background: var(--line); }
+  .picked button { position: absolute; top: -6px; right: -6px; width: 24px; height: 24px; border-radius: 50%; line-height: 1; padding: 0;
+    background: var(--text); color: var(--bg); font-size: 14px; }
+  .problem { color: var(--bad); font-size: 14px; margin: 0 4px 8px; }
+  body.dropping .box { border-color: var(--accent); border-style: dashed; }
+</style>
+</head>
+<body>
+<header>
+  <nav class="tabs" aria-label="Lola"><a href="chat" aria-current="page">Chat</a><a href="./#camera">Camera</a></nav>
+  <label class="away" title="Lola knows you're away while this is on"><span>I'm away from home</span>
+    <span class="switch"><input type="checkbox" id="away"><span></span></span></label>
+</header>
+<div class="offline" id="offline" role="status" hidden>Not connected to Lola's add-on. Trying again…</div>
+
+<div id="scroll"><div id="log" role="log" aria-live="polite" aria-label="Chat with Lola"></div></div>
+
+<form class="composer" id="composer">
+  <p class="problem" id="problem" role="alert" hidden></p>
+  <div class="picked" id="picked" hidden></div>
+  <div class="box">
+    <label class="round add" title="Add photos (or paste or drop them)">
+      <input type="file" id="files" accept="image/*" multiple aria-label="Add photos">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 16l-5-5-9 9"/></svg>
+    </label>
+    <textarea id="text" rows="1" maxlength="8000" placeholder="Write to Lola" aria-label="Write to Lola"></textarea>
+    <button class="round send" id="send" aria-label="Send" disabled>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+    </button>
+  </div>
+</form>
+
+<script src="panel.js"></script>
+<script>
+"use strict";
+const MOST_PHOTOS = 5;             // in one message (as the add-on takes)
+const $ = id => document.getElementById(id);
+const touch = matchMedia("(pointer: coarse)").matches;   // a phone: Enter makes a new line there
+
+let messages = [];                 // what the add-on has, oldest first
+let more = false;                  // it has earlier ones too
+let unsent = [];                   // on their way to the add-on, or stuck here: messages with `files`, not `photos`
+let writing = null;                // her answer so far, while she's writing one
+let picked = [];                   // photos for the next message: {blob, url}
+let loaded = false;
+
+function element(tag, className = "", text = "") {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text) node.textContent = text;
+  return node;
+}
+
+// ---------- the chat ----------
+
+const clock = at => new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+
+function dayName(at) {
+  const day = new Date(at), today = new Date(), yesterday = new Date();
+  yesterday.setDate(today.getDate() - 1);
+  if (day.toDateString() === today.toDateString()) return "Today";
+  if (day.toDateString() === yesterday.toDateString()) return "Yesterday";
+  return day.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long" });
+}
+
+// Her words or his, with web addresses as links.
+function words(text) {
+  const bubble = element("div", "bubble");
+  for (const part of text.split(/(https?:\/\/[^\s<>"]*[^\s<>".,;:!?)\]'])/)) {
+    if (!/^https?:\/\//.test(part)) { bubble.append(part); continue; }
+    const link = element("a", "", part);
+    link.href = part; link.target = "_blank"; link.rel = "noopener noreferrer";
+    bubble.append(link);
+  }
+  return bubble;
+}
+
+function photoRow(addresses) {
+  const row = element("div", "photos");
+  for (const address of addresses) {
+    const link = element("a"), img = element("img");
+    link.href = address; link.target = "_blank";
+    img.src = address; img.alt = "Photo"; img.loading = "lazy";
+    img.onload = keepDown;
+    link.append(img);
+    row.append(link);
+  }
+  return row;
+}
+
+// One message. turns: the other one wrote the message before it. last: of a run by the same one.
+// Under it: how she felt, what went wrong, and (the last of a run) the time.
+function messageView(m, { turns, last }) {
+  const box = element("div", `msg ${m.from}${turns ? " turns" : ""}`), mine = Boolean(m.files);
+  const photos = mine ? m.files.map(f => f.url) : (m.photos || []).map(name => new URL("chat/photo/" + name, base).href);
+  if (photos.length) box.append(photoRow(photos));
+  if (m.text) box.append(words(m.text));
+  else if (m.from === "her" && !(m.tags || []).length) box.append(element("div", "nothing", "She didn't write anything."));
+  const under = element("div", "under");
+  if ((m.tags || []).length) under.append(element("span", "", m.tags.join(", ")));
+  if (m.problem && (last || mine || m.from === "her")) under.append(element("span", "bad", m.problem));
+  if (mine && m.problem) under.append(button("Send again", () => send(m)), button("Remove", () => dropUnsent(m)));
+  else if (mine) under.append(element("span", "", "Sending…"));
+  else if (m.state === "failed" && last) under.append(button("Have her try again", () => retry(m.id)));
+  if (last && !mine) under.append(element("span", "", clock(m.at)));
+  if (under.childNodes.length) box.append(under);
+  return box;
+}
+
+function button(text, act) {
+  const b = element("button", "", text);
+  b.type = "button";
+  b.onclick = act;
+  return b;
+}
+
+function show() {
+  const log = $("log"), down = atBottom();
+  const all = [...messages, ...unsent];
+  const nodes = [];
+  if (more) { const b = button("Show earlier messages", earlier); b.id = "earlier"; nodes.push(b); }
+  if (!all.length && writing === null && loaded) {
+    nodes.push(element("p", "empty", "Write to Lola. It's the same Lola as at home: she remembers what you've talked about, and will remember this."));
+  }
+  all.forEach((m, i) => {
+    const before = all[i - 1], after = all[i + 1];
+    const newDay = !before || new Date(before.at).toDateString() !== new Date(m.at).toDateString();
+    if (newDay) nodes.push(element("div", "day", dayName(m.at)));
+    const last = !after || after.from !== m.from || !after.files !== !m.files || (after.state === "failed") !== (m.state === "failed")
+      || new Date(after.at) - new Date(m.at) > 10 * 60000;
+    nodes.push(messageView(m, { turns: !newDay && before.from !== m.from, last }));
+  });
+  if (writing !== null) nodes.push(writingView(all[all.length - 1]));
+  log.replaceChildren(...nodes);
+  if (down) toBottom();
+}
+
+function writingView(before) {
+  const box = element("div", "msg her" + (before && before.from === "her" ? "" : " turns"));
+  box.id = "writing";
+  if (writing.trim()) box.append(words(writing.trimStart()));
+  else {
+    const bubble = element("div", "bubble"), dots = element("span", "dots");
+    dots.append(element("i"), element("i"), element("i"));
+    bubble.setAttribute("aria-label", "Lola is writing");
+    bubble.append(dots);
+    box.append(bubble);
+  }
+  return box;
+}
+
+// More of her answer: only its own bubble changes.
+function showWriting() {
+  const old = $("writing"), down = atBottom();
+  if (!old || writing === null) return show();
+  const fresh = writingView(null);
+  fresh.className = old.className;
+  old.replaceWith(fresh);
+  if (down) toBottom();
+}
+
+// Stay at the newest message, unless he has scrolled up to read.
+let stick = true;
+const atBottom = () => stick;
+function toBottom() { stick = true; $("scroll").scrollTop = $("scroll").scrollHeight; }
+function keepDown() { if (stick) toBottom(); }
+$("scroll").addEventListener("scroll", () => {
+  const s = $("scroll");
+  stick = s.scrollHeight - s.scrollTop - s.clientHeight < 60;
+});
+addEventListener("resize", keepDown);
+
+async function earlier() {
+  const scroll = $("scroll"), fromEnd = scroll.scrollHeight - scroll.scrollTop;
+  try {
+    const response = await call("chat/earlier?before=" + encodeURIComponent(messages[0].id), { cache: "no-store" });
+    const data = await response.json();
+    messages = [...data.messages, ...messages];
+    more = data.more;
+    stick = false;
+    show();
+    scroll.scrollTop = scroll.scrollHeight - fromEnd;   // (what he was reading stays where it was)
+  } catch { trouble("The earlier messages couldn't be loaded."); }
+}
+
+// ---------- what the add-on tells ----------
+
+function onMessage(event) {
+  if (event.type === "all") {
+    // After a lost connection the newest messages come again: keep the earlier ones he has open.
+    const first = event.messages[0], at = first ? messages.findIndex(m => m.id === first.id) : -1;
+    const kept = at > 0 ? messages.slice(0, at) : [];
+    messages = [...kept, ...event.messages];
+    if (!kept.length) more = event.more;
+    unsent = unsent.filter(m => !messages.some(have => have.id === m.id));
+    $("away").checked = event.away;
+    writing = event.writing;
+    loaded = true;
+    show();
+  } else if (event.type === "message") {
+    const at = messages.findIndex(m => m.id === event.message.id);
+    if (at >= 0) messages[at] = event.message; else messages.push(event.message);
+    unsent = unsent.filter(m => m.id !== event.message.id);
+    if (event.message.from === "her") writing = null;   // (her finished answer takes the place of the one being written)
+    show();
+  } else if (event.type === "writing") {
+    writing = event.on ? "" : null;
+    show();
+  } else if (event.type === "piece") {
+    writing = (writing || "") + event.text;
+    showWriting();
+  } else if (event.type === "away") {
+    $("away").checked = event.on;
+  }
+}
+
+// ---------- writing to her ----------
+
+const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, "0")).join("");
+
+async function send(m) {
+  delete m.problem;
+  if (!unsent.includes(m)) unsent.push(m);
+  stick = true;
+  show();
+  const form = new FormData();
+  form.append("id", m.id);
+  form.append("text", m.text);
+  for (const f of m.files) form.append("photo", f.blob, "photo.jpg");
+  try {
+    const response = await call("chat/send", { method: "POST", body: form });
+    const data = await response.json().catch(() => ({ message: response.status === 413 ? "The photos are too big." : `The add-on said HTTP ${response.status}.` }));
+    if (response.ok && data.ok) return;   // (the add-on tells the page about the message itself)
+    m.problem = data.message || "That didn't work.";
+  } catch {
+    m.problem = "Not sent: no connection.";
+  }
+  show();
+}
+
+function dropUnsent(m) {
+  unsent = unsent.filter(u => u !== m);
+  show();
+}
+
+async function retry(id) {
+  try {
+    const response = await call("chat/retry", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id }) });
+    if (!response.ok) trouble((await response.json().catch(() => ({}))).message || "That didn't work.");
+  } catch { trouble("No connection to Lola's add-on."); }
+}
+
+function trouble(text) {
+  $("problem").textContent = text || "";
+  $("problem").hidden = !text;
+}
+
+const text = $("text");
+
+function fit() {   // the text box grows with what's in it
+  text.style.height = "auto";
+  text.style.height = text.scrollHeight + "px";
+  $("send").disabled = !text.value.trim() && !picked.length;
+  keepDown();
+}
+
+$("composer").onsubmit = event => {
+  event.preventDefault();
+  const said = text.value.trim();
+  if (!said && !picked.length) return;
+  const message = { id: newId(), at: new Date().toISOString(), from: "him", text: said, files: picked };
+  text.value = ""; picked = [];
+  try { localStorage.removeItem("lolaDraft"); } catch { }
+  trouble("");
+  showPicked();
+  send(message);
+  text.focus();
+};
+text.addEventListener("keydown", event => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing && !touch) { event.preventDefault(); $("composer").requestSubmit(); }
+});
+text.addEventListener("input", () => {
+  try { localStorage.setItem("lolaDraft", text.value); } catch { }   // (kept if he goes to the other tab)
+  fit();
+});
+
+// ---------- photos ----------
+
+async function addPhotos(files) {
+  const images = [...files].filter(f => f.type.startsWith("image/"));
+  if (!images.length) return;
+  trouble(picked.length + images.length > MOST_PHOTOS ? `${MOST_PHOTOS} photos at most in one message.` : "");
+  for (const file of images.slice(0, MOST_PHOTOS - picked.length)) {
+    let blob = file;
+    try { blob = await shrink(file); } catch { /* send it as it is: the add-on says if it can't read it */ }
+    if (picked.length < MOST_PHOTOS) picked.push({ blob, url: URL.createObjectURL(blob) });
+  }
+  showPicked();
+}
+
+function showPicked() {
+  $("picked").hidden = !picked.length;
+  $("picked").replaceChildren(...picked.map(photo => {
+    const box = element("div"), img = element("img"), remove = button("×", () => {
+      URL.revokeObjectURL(photo.url);
+      picked = picked.filter(p => p !== photo);
+      trouble("");
+      showPicked();
+    });
+    img.src = photo.url; img.alt = "Photo to send";
+    remove.setAttribute("aria-label", "Remove this photo");
+    box.append(img, remove);
+    return box;
+  }));
+  fit();
+}
+
+$("files").onchange = event => { addPhotos(event.target.files); event.target.value = ""; text.focus(); };
+text.addEventListener("paste", event => {
+  if (event.clipboardData.files.length) { event.preventDefault(); addPhotos(event.clipboardData.files); }
+});
+addEventListener("dragover", event => { event.preventDefault(); document.body.classList.add("dropping"); });
+addEventListener("dragleave", event => { if (!event.relatedTarget) document.body.classList.remove("dropping"); });
+addEventListener("drop", event => {
+  event.preventDefault();
+  document.body.classList.remove("dropping");
+  addPhotos(event.dataTransfer.files);
+});
+
+// ---------- away ----------
+
+$("away").onchange = async event => {
+  const on = event.target.checked;
+  try {
+    const response = await call("chat/away", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ on }) });
+    if (!response.ok) throw new Error(String(response.status));
+    trouble("");
+  } catch {
+    event.target.checked = !on;
+    trouble("That couldn't be changed: no connection to Lola's add-on.");
+  }
+};
+
+rememberTab("chat");
+try { text.value = localStorage.getItem("lolaDraft") || ""; } catch { }
+fit();
+keepConnected("chat/ws", $("offline"), { onMessage });
+if (!touch) text.focus();
+</script>
+</body>
+</html>

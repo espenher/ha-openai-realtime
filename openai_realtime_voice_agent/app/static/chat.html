@@ -93,9 +93,10 @@ function turnView(t) {
       el('div', { className: 'bubble', textContent: t.heard || '' })));
     return box;
   }
-  const mine = t.kind === 'speech';
+  const typed = t.kind === 'typed';   // (written on the chat page in Home Assistant)
+  const mine = typed || t.kind === 'speech';
   const asked = el('div', { className: `turn ${mine ? 'you' : 'told'}` },
-    el('span', { className: 'who', textContent: `${time(t.at)} · ${mine ? 'you (as heard)' : 'told to speak up'}` }));
+    el('span', { className: 'who', textContent: `${time(t.at)} · ${typed ? 'you (written)' : mine ? 'you (as heard)' : 'told to speak up'}` }));
   if (t.hidden) asked.append(hiddenBlock(t.hidden, 'Hidden context in front of this'));
   asked.append(el('div', { className: 'bubble', textContent: t.heard || '' }));
   box.append(asked, el('div', { className: 'turn her' }, el('span', { className: 'who', textContent: 'her' }), withChips(t.reply || '')));

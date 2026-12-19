@@ -50,6 +50,8 @@ HA_API = "http://supervisor/core/api"
 # long a turn starts a new one (which needs the avatar context again), and the
 # old one gets its diary request while Home Assistant still has it.
 CONVERSATION_IDLE_S = 240
+# Told when a conversation he was typing in (chat.py) goes on by voice, or she's told to speak up in it.
+ALOUD = "Not said by the user: this isn't the chat page. What you say now is spoken aloud at home."
 
 
 def _headers() -> dict[str, str]:
@@ -99,6 +101,7 @@ class HAConversationAgent:
         self._last = 0.0
         self._told = ""   # the situation she was last told about
         self._told_work = ""   # the work status she was last told about
+        self._told_where = ""  # how her answers reach him, as she was last told ("": aloud)
         self._espen_spoke = False   # this conversation had a turn from him (not only announcements)
         self._ending: asyncio.Task | None = None
         self._lock = asyncio.Lock()   # a turn and the diary request never overlap
@@ -109,12 +112,15 @@ class HAConversationAgent:
         """The conversation going on, if any (for chat log lines written elsewhere)."""
         return self._conversation_id
 
-    async def ask(self, text: str, context: str, situation: str = "", kind: str = "speech", aside: str = "") -> str:
+    async def ask(self, text: str, context: str, situation: str = "", kind: str = "speech", aside: str = "",
+                  where: str = "") -> str:
         """situation: what she's doing right now (also in context); repeated when it changes.
-        kind: "speech" (what speech-to-text heard from Espen) or "unprompted" (an
-        announcement or a touch she's told to speak up about), for the chat log.
+        kind: "speech" (what speech-to-text heard from Espen), "typed" (he wrote it: chat.py) or
+        "unprompted" (an announcement or a touch she's told to speak up about), for the chat log.
         aside: a hidden note for this turn only (in active mode: what she overheard, and
-        why this is for her)."""
+        why this is for her).
+        where: how her answer reaches him when it isn't spoken aloud (chat.py); she's told when
+        that changes."""
         await self._learn_time_zone()
         async with self._lock:
             new = self._conversation_id is None or time.monotonic() - self._last > self._idle_s()
@@ -125,6 +131,7 @@ class HAConversationAgent:
                 full = "\n\n".join(filter(None, [context.strip(), memory.context(), work]))
                 hidden = "(Context for you, not said by the user; don't mention it.)\n" + full + "\n(End of context.)\n\n"
                 self._espen_spoke = False
+                self._told_where = ""
             else:
                 if situation and situation != self._told:
                     hidden = f"(Right now, not said by the user: {situation})\n\n"
@@ -133,18 +140,21 @@ class HAConversationAgent:
                                else "(Your work at his PC is over for now.)\n\n")
             self._told = situation
             self._told_work = work_sig
+            if where != self._told_where:
+                hidden += f"({where or ALOUD})\n\n"
             hidden += aside
             t0 = time.monotonic()
             data = await self._send(hidden + text, None if new else self._conversation_id)
             self._conversation_id = data.get("conversation_id") or self._conversation_id
             self._last = time.monotonic()
+            self._told_where = where
             speech = _speech(data)
             logger.info(f"🧠 {self.label or PERSONA.second_agent} answered in {self._last - t0:.1f}s"
                         + (" (new conversation)" if new else ""))
             memory.log_turn(self._conversation_id, kind, text, hidden, speech)
             if not is_quiet(speech):   # what she only overheard doesn't count as having talked
                 memory.touch_talked()
-                self._espen_spoke = self._espen_spoke or kind in ("speech", "watch")   # (a film together counts)
+                self._espen_spoke = self._espen_spoke or kind in ("speech", "typed", "watch")   # (a film together counts)
         if self._ending:
             self._ending.cancel()
         self._ending = asyncio.create_task(self._end_after_quiet(self._conversation_id))

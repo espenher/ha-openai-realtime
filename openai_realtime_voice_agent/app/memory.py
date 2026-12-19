@@ -337,7 +337,8 @@ _chatlog_lock = threading.Lock()
 
 
 def log_turn(conversation: str | None, kind: str, heard: str, hidden: str, reply: str) -> None:
-    """One turn. kind: "speech" (what speech-to-text heard from Espen), "unprompted"
+    """One turn. kind: "speech" (what speech-to-text heard from Espen), "typed" (what he
+    wrote to her on the chat page, chat.py), "unprompted"
     (something she was told to speak up about), "watch" (a moment in a film they watch
     together, watch_mode.py), "diary" (the end-of-conversation request) or "overheard"
     (active mode heard him but didn't ask her; no reply).

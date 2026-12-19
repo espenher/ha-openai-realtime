@@ -23,9 +23,10 @@ from app.session_manager import SessionManager
 from app.audio_recording_service import AudioRecordingService
 from app.phase_emitter import PhaseEmitter, STALE_AUDIO, TURN_LIVENESS
 from app.persona import CONFIG as PERSONA, SECOND, STATE as PERSONA_STATE, TtsGate
-from app.avatar import HUB as AVATAR, AvatarTags, AvatarTap
+from app.avatar import HUB as AVATAR, AvatarTags, AvatarTap, ReplyTags
 from app.avatar_body import TOUCH_NOTE_S, avatar_instructions, body_tag_action, describe_activity
 from app.cameras import CAMERAS
+from app.chat import CHAT
 from app.claude_brain import DIRECT, Brains, glance as eyes_glance
 from app.door import DOOR
 from app.eyes import EYES
@@ -1023,6 +1024,15 @@ class WebSocketHandler:
                             "The photo is in front of you; react to it.)"))
 
         CAMERAS.on_photo = _show_photo
+
+        async def _chat_ask(text: str, *, where: str, aside: str, photos: list[bytes], on_text, eyes: bool) -> str:
+            """Espen wrote to her on the chat page (chat.py): her turn like any other, but her
+            answer goes to the page. Nothing here needs the Voice PE or the realtime session."""
+            return await ha_agent.ask(text, avatar_instructions(for_agent=True), _situation(), kind="typed",
+                                      aside=aside, where=where, on_text=on_text, images=photos or None, eyes=eyes)
+
+        if ha_agent is not None:
+            CHAT.connect(_chat_ask, lambda: ReplyTags(lambda value: ACTIVE.tag_action(value) or body_tag_action(value)))
 
         async def _watch_remark(text: str) -> str:
             """Watching a film together (watch_mode.py): a moment she may remark on. Only if

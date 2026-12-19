@@ -2,7 +2,7 @@
 
 The page (avatar.py: her room, the chat, her memory, what his PC programs use)
   Every device has its own key. A device without one gets only the door page (static/door.html),
-  which shows a short code. Espen lets it in from "Lola camera" in Home Assistant (cameras.py,
+  which shows a short code. Espen lets it in from "Lola" → Camera in Home Assistant (cameras.py,
   Devices), where the same code is shown, and can remove it there again.
   - A browser keeps its key in a cookie. His PC programs (LolaPC/lola_door.py) send it as X-Lola-Key.
   - Only a hash of each key is stored here.
@@ -160,7 +160,7 @@ class Door:
                "name": program or _browser_name(request.headers.get("User-Agent", "")), "program": bool(program),
                "address": address, "at": time.monotonic(), "polled": time.monotonic(), "state": "waiting"}
         self._asking[secrets.token_hex(8)] = ask
-        logger.info(f"🚪 {ask['name']} ({address}) asks to be let in: \"Lola camera\" → Devices in Home Assistant")
+        logger.info(f"🚪 {ask['name']} ({address}) asks to be let in: \"Lola\" → Camera → Devices in Home Assistant")
         return web.json_response({"ticket": ask["ticket"], "code": ask["code"], "seconds": ASK_S})
 
     async def _wait_route(self, request: web.Request) -> web.Response:
@@ -210,7 +210,7 @@ class Door:
         for ask_id in [i for i, a in self._asking.items() if now - a["at"] > ASK_S or now - a["polled"] > WAITING_S]:
             del self._asking[ask_id]
 
-    # ---------- Espen's side ("Lola camera" in Home Assistant, cameras.py) ----------
+    # ---------- Espen's side ("Lola" → Camera in Home Assistant, cameras.py) ----------
 
     def status(self) -> dict:
         self._forget_old()

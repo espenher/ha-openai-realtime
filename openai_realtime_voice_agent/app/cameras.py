@@ -1,7 +1,7 @@
 """Lola's cameras: Espen's phone, and the room webcam.
 
-The camera page (static/camera.html) is the add-on's panel in Home Assistant ("Lola camera"
-in the sidebar, in the HA app too). It's served on the ingress port only, so only someone
+The camera page (static/camera.html) is a tab of the add-on's panel in Home Assistant ("Lola" in
+the sidebar, in the HA app too), next to the chat page (chat.py). They're served on the ingress port only, so only someone
 logged in to Home Assistant reaches it, and only through Home Assistant.
 
 Phone
@@ -49,6 +49,7 @@ import aiohttp
 from aiohttp import WSMsgType, web
 
 from app import ha_agent, show_notes
+from app.chat import CHAT
 from app.door import DOOR
 from app.eyes import EYES
 from app.pc_link import PC_LINK, save_look_files
@@ -75,8 +76,8 @@ LONGEST_SIDE = 1568   # bigger pictures are made smaller (Claude would anyway)
 NOTE_CHARS = 500
 
 # What she's told when she can't look (also shown on the page).
-PHONE_CLOSED = ("Espen's phone camera isn't open. He can open \"Lola camera\" in the Home Assistant "
-                "app and turn on live view, or send you a photo from there.")
+PHONE_CLOSED = ("Espen's phone camera isn't open. He can open the Camera tab of \"Lola\" in the Home "
+                "Assistant app and turn on live view, or send you a photo from there.")
 
 
 class Cameras:
@@ -100,6 +101,7 @@ class Cameras:
             return
         app = web.Application(middlewares=[self._only_ingress], client_max_size=16 * 1024 * 1024)
         app.router.add_get("/", self._page)
+        app.router.add_get("/panel.js", self._panel_js)
         app.router.add_get("/ws", self._ws)
         app.router.add_get("/status", self._status_route)
         app.router.add_post("/photo", self._photo_route)
@@ -122,10 +124,11 @@ class Cameras:
         app.router.add_post("/shows", self._shows_change_route)
         app.router.add_get("/door", self._door_route)
         app.router.add_post("/door", self._door_answer_route)
+        CHAT.add_routes(app, shrink=_smaller)   # the chat page (chat.py)
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
         await web.TCPSite(runner, "0.0.0.0", port).start()
-        logger.info(f"📷 camera page on ingress port {port} (\"Lola camera\" in Home Assistant); webcam: "
+        logger.info(f"📷 camera and chat pages on ingress port {port} (\"Lola\" in Home Assistant); webcam: "
                     + (WEBCAM_ENTITY or "on his PC (LolaPC)") + f", switch {WEBCAM_SWITCH}")
 
     async def _port(self) -> int:
@@ -153,6 +156,10 @@ class Cameras:
 
     async def _page(self, request: web.Request) -> web.Response:
         return web.FileResponse(PAGE, headers={"Cache-Control": "no-cache"})
+
+    async def _panel_js(self, request: web.Request) -> web.Response:
+        """What the camera page and the chat page share (static/panel.js)."""
+        return web.FileResponse(PAGE.parent / "panel.js", headers={"Cache-Control": "no-cache"})
 
     async def _ws(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse(heartbeat=25, max_msg_size=12 * 1024 * 1024)
